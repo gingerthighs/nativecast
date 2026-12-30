@@ -199,8 +199,8 @@ impl Session {
         });
     }
 
-    /// Calls `on_packet(picture, pts_us, key, data)` for media sent through the relay.
-    /// `picture` is a number, or null for sound.
+    /// Calls `on_packet(picture, pts_us, mark, data)` for media sent through the relay.
+    /// `picture` is a number, or null for sound. `mark` is not 0 for keyframes, and tells sounds apart.
     pub fn receive(&self, on_packet: Function) {
         let (conn, numbered) = (self.conn.clone(), self.numbered());
         spawn_local(async move {
@@ -261,11 +261,11 @@ async fn read_picture(waiting: Rc<RefCell<HashMap<u8, VecDeque<RecvStream>>>>, p
 
 async fn read_stream(mut stream: RecvStream, picture: Option<u8>, on_packet: Function) {
     let kind = if picture.is_some() { proto::STREAM_VIDEO } else { proto::STREAM_AUDIO };
-    while let Ok(Some((pts_us, key, data))) = proto::read_media(&mut stream, kind).await {
+    while let Ok(Some((pts_us, mark, data))) = proto::read_media(&mut stream, kind).await {
         let args = js_sys::Array::of4(
             &picture.map_or(JsValue::NULL, JsValue::from),
             &(pts_us as f64).into(),
-            &key.into(),
+            &mark.into(),
             &Uint8Array::from(data.as_ref()).into(),
         );
         let _ = on_packet.apply(&JsValue::NULL, &args);

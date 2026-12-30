@@ -79,12 +79,12 @@ export class VideoPlayer {
 
   private decode(packet: Packet): void {
     if (this.needKey) {
-      if (!packet.key) return this.askKey();
+      if (!packet.mark) return this.askKey();
       const codec = codecOf(packet.data);
       if (!codec) return;
       this.configure(codec);
       this.needKey = false;
-    } else if (packet.key) {
+    } else if (packet.mark) {
       // The host may change the resolution or encoder in between.
       const codec = codecOf(packet.data);
       if (codec && codec !== this.codec) this.configure(codec);
@@ -92,7 +92,7 @@ export class VideoPlayer {
     if (!this.decoder) return this.restart();
     if (this.decoder.decodeQueueSize > MAX_QUEUED) return this.restart();
     try {
-      const type = packet.key ? "key" : "delta";
+      const type = packet.mark ? "key" : "delta";
       this.decoder.decode(new EncodedVideoChunk({ type, timestamp: packet.pts, data: packet.data }));
     } catch (e) {
       this.fail(e as Error);
@@ -192,8 +192,9 @@ export class AudioPlayer {
   next = 0;
   /** How far sound and picture are apart, in seconds. */
   drift = 0;
-  packets = 0;
   peak = 0;
+  /** Together with that of the speaker. */
+  readonly volume: GainNode;
   private decoder: AudioDecoder | null = null;
   private closed = !AudioPlayer.supported;
   private readonly scheduled = new Set<AudioBufferSourceNode>();
@@ -202,6 +203,8 @@ export class AudioPlayer {
     private readonly speaker: Speaker,
     private readonly clock: Clock,
   ) {
+    this.volume = speaker.context.createGain();
+    this.volume.connect(speaker.volume);
     if (!this.closed) this.decoder = this.configure();
   }
 
@@ -218,14 +221,13 @@ export class AudioPlayer {
   }
 
   push(packet: Packet): void {
-    this.packets++;
     if (this.closed) return;
     this.decoder ??= this.configure();
     this.decoder.decode(new EncodedAudioChunk({ type: "key", timestamp: packet.pts, data: packet.data }));
   }
 
   private play(data: AudioData): void {
-    const { context, volume } = this.speaker;
+    const { context } = this.speaker;
     const { numberOfFrames: frames, numberOfChannels: channels, sampleRate, timestamp } = data;
     const buffer = context.createBuffer(channels, frames, sampleRate);
     for (let c = 0; c < channels; c++) {
@@ -249,7 +251,7 @@ export class AudioPlayer {
     // Inaudible, but keeps sound and picture together.
     const rate = 1 - Math.max(-0.004, Math.min(0.004, Math.abs(this.drift) < 0.004 ? 0 : this.drift * 0.2));
     source.playbackRate.value = rate;
-    source.connect(volume);
+    source.connect(this.volume);
     source.start(this.next);
     this.scheduled.add(source);
     source.onended = () => this.scheduled.delete(source);
@@ -267,5 +269,6 @@ export class AudioPlayer {
     if (this.decoder && this.decoder.state !== "closed") this.decoder.close();
     this.decoder = null;
     this.closed = true;
+    this.volume.disconnect();
   }
 }

@@ -42,9 +42,9 @@ button.primary:hover { background: #4274ec; }
 #dismiss { margin-left: .5rem; padding: .2em .7em; background: #5a451c; }
 #bar { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem 1rem; padding: .6rem 1rem; background: #1b1b1bea; transition: opacity .2s; }
 #stats { color: #b0b0b0; font-variant-numeric: tabular-nums; margin-right: auto; }
-#choice { display: flex; flex-wrap: wrap; gap: .3rem; }
-#choice button { max-width: 12rem; padding: .25em .8em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#choice [aria-pressed=true] { background: #3566dd; color: #fff; }
+#choice, #sounds { display: flex; flex-wrap: wrap; gap: .3rem; }
+#choice button, #sounds button { max-width: 12rem; padding: .25em .8em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#choice [aria-pressed=true], #sounds [aria-pressed=true] { background: #3566dd; color: #fff; }
 #me { display: flex; align-items: center; gap: .5rem; }
 #name { width: 9rem; padding: .2em .5em; border: 1px solid #4a4a4a; border-radius: 6px; background: #0c0c0c; color: inherit; font: inherit; }
 #from { max-width: 18rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -54,6 +54,8 @@ button.primary:hover { background: #4274ec; }
 #always { display: flex; align-items: center; gap: .4rem; }
 #stay { margin-top: .75rem; }
 #sound { display: flex; align-items: center; gap: .5rem; }
+#sounds span { display: flex; align-items: center; gap: .3rem; }
+#sounds input { width: 5rem; accent-color: var(--accent); }
 #volume { width: 7rem; accent-color: var(--accent); }
 .idle, .idle .picture { cursor: none; }
 .idle .name { opacity: 0; }

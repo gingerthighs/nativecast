@@ -30,6 +30,11 @@ pub const PICTURES: u8 = b'P';
 /// in hex, each in a line. The pass is used once instead of the token, because
 /// the viewer looks like a different device there. Older viewers ignore it.
 pub const OWN_RELAY: u8 = b'Y';
+/// The host's sounds if there is more than one, see [`sounds_text`]. Viewers
+/// answer with the numbers of those they want to hear. Whoever never does that,
+/// like older ones, gets a single sound with the number 0. Up to version 0.6 the
+/// host's only sound has the number 1.
+pub const SOUNDS: u8 = b'S';
 /// Contains the number of the picture.
 const KEYFRAME: u8 = b'K';
 /// Contains the number of the picture and the largest useful width and height as
@@ -189,6 +194,24 @@ pub fn parse_pictures(text: &[u8]) -> Vec<(u8, String)> {
     String::from_utf8_lossy(text).lines().filter_map(parse).collect()
 }
 
+/// One line for each sound: its number, `*` if it contains all the others or else
+/// `-`, and its name.
+pub fn sounds_text(sounds: &[(u8, bool, String)]) -> String {
+    let line = |(number, whole, name): &(u8, bool, String)| {
+        format!("{number} {} {}\n", if *whole { '*' } else { '-' }, clean_name(name.as_bytes()))
+    };
+    sounds.iter().map(line).collect()
+}
+
+pub fn parse_sounds(text: &[u8]) -> Vec<(u8, bool, String)> {
+    let parse = |line: &str| {
+        let mut parts = line.splitn(3, ' ');
+        let (number, whole) = (parts.next()?.parse().ok()?, parts.next()? == "*");
+        Some((number, whole, clean_name(parts.next()?.as_bytes())))
+    };
+    String::from_utf8_lossy(text).lines().filter_map(parse).collect()
+}
+
 /// Largest width and height that a picture may be transmitted with.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Limit(pub u32, pub u32);
@@ -233,11 +256,13 @@ impl Limit {
 
 /// Something a viewer asks for. Pictures have numbers from 1 on. 0 stands for
 /// the first one, or for all that nothing else was said about.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum Wish {
     Keyframe(u8),
     /// The largest useful size, or nothing if the picture is not needed for now.
     Size(u8, Option<Limit>),
+    /// The sounds to transmit, or none for a single one with everything.
+    Sounds(Vec<u8>),
 }
 
 impl Wish {
@@ -245,6 +270,9 @@ impl Wish {
     pub fn message(self, numbered: bool) -> Vec<u8> {
         let (kind, content) = match self {
             Self::Keyframe(picture) => (KEYFRAME, vec![picture]),
+            // Hosts without numbers do not know this.
+            Self::Sounds(_) if !numbered => return Vec::new(),
+            Self::Sounds(numbers) => (SOUNDS, numbers),
             Self::Size(picture, size) => {
                 let Limit(w, h) = size.unwrap_or(Limit(0, 0));
                 let [w, h] = [w, h].map(|v| (v.min(u16::MAX as u32) as u16).to_le_bytes());
@@ -260,6 +288,7 @@ impl Wish {
         let picture = content.first().copied().unwrap_or(0);
         match kind {
             KEYFRAME => Some(Self::Keyframe(picture)),
+            SOUNDS => Some(Self::Sounds(content.to_vec())),
             SIZE => {
                 let size: [u8; 4] = content.get(1..5)?.try_into().ok()?;
                 Some(Self::Size(picture, parse_size(size)))
@@ -299,17 +328,18 @@ fn parse_size(b: [u8; 4]) -> Option<Limit> {
     (b != [0; 4]).then(|| Limit(size([b[0], b[1]]), size([b[2], b[3]])).or(Limit::SMALLEST))
 }
 
-/// Media packet header: length, timestamp, flags.
-pub fn media_header(pts_us: u64, key: bool, len: usize) -> [u8; MEDIA_HEADER] {
+/// Media packet header: length, timestamp, and a mark that tells keyframes, or for
+/// sound which one it is.
+pub fn media_header(pts_us: u64, mark: u8, len: usize) -> [u8; MEDIA_HEADER] {
     let mut h = [0; MEDIA_HEADER];
     h[..4].copy_from_slice(&(len as u32).to_le_bytes());
     h[4..12].copy_from_slice(&pts_us.to_le_bytes());
-    h[12] = key as u8;
+    h[12] = mark;
     h
 }
 
 /// Reads one media packet, or `None` when the stream ended or was reset.
-pub async fn read_media(r: &mut RecvStream, kind: u8) -> Result<Option<(u64, bool, Bytes)>> {
+pub async fn read_media(r: &mut RecvStream, kind: u8) -> Result<Option<(u64, u8, Bytes)>> {
     let mut h = [0u8; MEDIA_HEADER];
     if r.read_exact(&mut h).await.is_err() {
         return Ok(None);
@@ -323,7 +353,7 @@ pub async fn read_media(r: &mut RecvStream, kind: u8) -> Result<Option<(u64, boo
     if r.read_exact(&mut data).await.is_err() {
         return Ok(None);
     }
-    Ok(Some((u64::from_le_bytes(h[4..12].try_into().unwrap()), h[12] != 0, data.into())))
+    Ok(Some((u64::from_le_bytes(h[4..12].try_into().unwrap()), h[12], data.into())))
 }
 
 #[cfg(test)]
@@ -376,6 +406,17 @@ mod tests {
         let text = pictures_text(&[(1, "a\n2 b".to_owned())]);
         assert_eq!(parse_pictures(text.as_bytes()), [(1, "a2 b".to_owned())]);
         assert_eq!(parse_pictures(b"x y\n300 z\n\n5"), []);
+    }
+
+    #[test]
+    fn lists_of_sounds_survive_the_wire() {
+        let list = [(1, true, "Monitor 1".to_owned()), (3, false, "Mein * Spiel".to_owned())];
+        assert_eq!(parse_sounds(sounds_text(&list).as_bytes()), list);
+        assert_eq!(parse_sounds(b""), []);
+        assert_eq!(parse_sounds(b"x * y\n2 -\n300 - z\n"), []);
+        let message = Wish::Sounds(vec![2, 3]).message(true);
+        assert_eq!(Wish::parse(message[0], &[2, 3]), Some(Wish::Sounds(vec![2, 3])));
+        assert!(Wish::Sounds(vec![1]).message(false).is_empty(), "older hosts do not know it");
     }
 
     #[test]

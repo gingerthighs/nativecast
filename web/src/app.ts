@@ -1,6 +1,7 @@
 import init, { Client, Clock, type Session, findCode, isValidCode } from "../client/pkg/nativecast_web.js";
 import { Connection, type Path } from "./connection.ts";
 import { AudioPlayer, Speaker, now } from "./player.ts";
+import { Sounds } from "./sounds.ts";
 import { type Stats, View } from "./view.ts";
 
 /** The elements of index.html that are more than plain ones. */
@@ -320,7 +321,7 @@ async function play(code: string, speaker: Speaker): Promise<string> {
     tooMany: () => tell(NOTICES.many),
     giveUp: () => connection.end("unsupported"),
   });
-  const audio = new AudioPlayer(speaker, clock);
+  const audio = new Sounds(speaker, clock, $("sounds"), (numbers) => connection.send("S", numbers));
   let bytes = 0;
   const connection: Connection = new Connection(
     session,
@@ -332,6 +333,7 @@ async function play(code: string, speaker: Speaker): Promise<string> {
       else view.push(picture, packet);
     },
     (pictures) => view.update(pictures),
+    (sounds) => audio.update(sounds),
     (offer) => {
       // Only once, because it may not work.
       if (ownRelay || !offer.key || offer.key === relayKey || new URL(offer.url).origin !== location.origin) return false;
@@ -391,10 +393,8 @@ async function play(code: string, speaker: Speaker): Promise<string> {
     $("stats").title = others.length ? pictures.map((p) => `${p.name}: ${size(p)}`).join("\n") : "";
     window.nativecast = {
       ...first, path: connection.path, rtt, mbps, delay: clock.delayMs, pictures,
-      audioPackets: audio.packets, peak: audio.peak,
-      audioAhead: audio.next ? audio.next - speaker.context.currentTime : null, drift: audio.drift,
+      ...audio.measure(),
     };
-    audio.peak = 0;
   }, 1000);
   const waiting = setInterval(() => {
     if (!view.started || hadPicture) return;

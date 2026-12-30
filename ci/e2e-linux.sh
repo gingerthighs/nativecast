@@ -20,9 +20,9 @@ fail() {
   exit 1
 }
 
-# Plays a tone as the given application until killed.
+# Plays a tone as the given application until killed: tone NAME [DEVICE] [FILE]
 tone() {
-  pw-play ${2:+--target "$2"} -P "{ application.name = \"$1\" application.process.binary = \"$1\" node.name = \"$1\" }" "$XDG_RUNTIME_DIR/tone.wav" &
+  pw-play ${2:+--target "$2"} -P "{ application.name = \"$1\" application.process.binary = \"$1\" node.name = \"$1\" }" "$XDG_RUNTIME_DIR/${3:-tone}.wav" &
   tone_pid=$!
 }
 
@@ -104,6 +104,14 @@ run() {
   echo "exit $?" >> "$out/size.txt"
   timeout 80 "$tests" several_pictures_come --ignored --nocapture > "$out/several.txt" 2>&1
   echo "exit $?" >> "$out/several.txt"
+  # The same tone twice, at different volumes.
+  gst-launch-1.0 -q audiotestsrc num-buffers=3000 volume=0.1 ! audio/x-raw,rate=48000,channels=2 ! wavenc ! filesink location="$XDG_RUNTIME_DIR/quiet.wav"
+  tone Firefox
+  loud_pid=$tone_pid
+  tone mpv "" quiet
+  timeout 80 "$tests" every_picture_has_its_own --ignored --nocapture > "$out/sounds.txt" 2>&1
+  echo "exit $?" >> "$out/sounds.txt"
+  kill $loud_pid $tone_pid
   timeout 80 "$tests" the_host_sees_a_preview --ignored --nocapture > "$out/preview.txt" 2>&1
   echo "exit $?" >> "$out/preview.txt"
 }
@@ -134,5 +142,6 @@ between watch-rest.txt 0 0.01 || fail "Ein ausgelassener Kanal ist im Stream zu 
 grep -q "1 passed" "$out/live.txt" && grep -q "^exit 0" "$out/live.txt" || fail "Änderungen im laufenden Stream"
 grep -q "1 passed" "$out/size.txt" && grep -q "^exit 0" "$out/size.txt" || fail "Auflösung bei mehreren Zuschauern"
 grep -q "1 passed" "$out/several.txt" && grep -q "^exit 0" "$out/several.txt" || fail "Mehrere Bilder gleichzeitig"
+grep -q "1 passed" "$out/sounds.txt" && grep -q "^exit 0" "$out/sounds.txt" || fail "Eigener Ton für jedes Bild"
 grep -q "1 passed" "$out/preview.txt" && grep -q "^exit 0" "$out/preview.txt" || fail "Vorschau"
 echo "OK: ${fps} fps, Musik übertragen, Discord und gewählte Programme ausgelassen"

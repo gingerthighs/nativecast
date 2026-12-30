@@ -3,7 +3,7 @@
 //!
 //! The decisions are kept free of Windows calls so that they can be tested anywhere.
 
-use crate::audio_select::{AudioSelection, Mode, covers, is_chat};
+use crate::audio_select::{AudioSelection, Mode, Program, covers, is_chat};
 use std::{
     collections::{HashMap, VecDeque},
     hash::Hash,
@@ -42,14 +42,45 @@ pub fn tree_root(map: &Processes, mut pid: u32) -> u32 {
     pid
 }
 
-/// Decides what to record, to be mixed if it is more than one part. `sessions` are
-/// the processes that own an audio session. `playing` tells whether our own process
-/// `own` can be heard.
-pub fn plan(selection: &AudioSelection, map: &Processes, sessions: &[u32], own: u32, playing: bool) -> Vec<Part> {
-    let is_excluded =
-        |p: &Process| selection.mode == Mode::System && covers(&selection.exclude, &[&p.name], is_chat(&p.name));
+/// Starts everything on the desktop, which does not make it a part of the shell.
+const SHELL: &str = "explorer";
 
-    if selection.mode == Mode::System {
+/// Whether an application has started this process to play its sound, like those
+/// that show web pages. The nearest one with a window decides, because launchers
+/// start applications of their own. `windows` are the processes that have one.
+fn is_part(map: &Processes, windows: &[u32], pid: u32, program: &Program) -> bool {
+    for pid in std::iter::once(pid).chain(ancestors(map, pid)) {
+        let Some(Process { name, .. }) = map.get(&pid) else { return false };
+        // Discord is only transmitted if somebody asks for exactly that.
+        if name.eq_ignore_ascii_case(SHELL) || is_chat(name) {
+            return false;
+        }
+        if covers(&program.names, &[name], false) {
+            return true;
+        }
+        if windows.contains(&pid) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Decides what to record, to be mixed if it is more than one part. `sessions` are
+/// the processes that own an audio session, and `windows` those with a window.
+/// `playing` tells whether our own process `own` can be heard.
+pub fn plan(
+    selection: &AudioSelection,
+    map: &Processes,
+    sessions: &[u32],
+    windows: &[u32],
+    own: u32,
+    playing: bool,
+) -> Vec<Part> {
+    let is_excluded = |p: &Process| {
+        matches!(selection.mode, Mode::System | Mode::Auto) && covers(&selection.exclude, &[&p.name], is_chat(&p.name))
+    };
+
+    if matches!(selection.mode, Mode::System | Mode::Auto) {
         let mut roots: Vec<_> =
             map.iter().filter(|(_, p)| is_excluded(p)).map(|(&pid, _)| tree_root(map, pid)).collect();
         roots.sort_unstable();
@@ -72,7 +103,12 @@ pub fn plan(selection: &AudioSelection, map: &Processes, sessions: &[u32], own: 
     for (&pid, _) in map.iter().filter(|(_, p)| is_excluded(p)) {
         tainted.extend(ancestors(map, pid));
     }
-    let wanted = |pid: &u32| *pid != own && map.get(pid).is_some_and(|p| selection.wants(&[&p.name], is_chat(&p.name)));
+    let is_wanted = |p: &Process| selection.wants(&[&p.name], is_chat(&p.name));
+    let wanted = |pid: &u32| {
+        *pid != own
+            && (map.get(pid).is_some_and(is_wanted)
+                || selection.programs.iter().any(|p| is_part(map, windows, *pid, p)))
+    };
     let ours = (playing && selection.own).then_some(own);
     let mut pids: Vec<u32> = sessions.iter().copied().filter(wanted).chain(ours).collect();
     pids.retain(|p| !tainted.contains(p));
@@ -180,8 +216,8 @@ mod tests {
 
     fn check_own(playing: bool, own: bool, mode: Mode, entries: &[&str]) -> Vec<Part> {
         let list: Vec<_> = entries.iter().map(|s| s.to_string()).collect();
-        let s = AudioSelection { mode, include: list.clone(), exclude: list, own };
-        plan(&s, &processes(), &[1, 11, 21, 30, 40, 41, OWN], OWN, playing)
+        let s = AudioSelection { mode, include: list.clone(), exclude: list, own, ..Default::default() };
+        plan(&s, &processes(), &[1, 11, 21, 30, 40, 41, OWN], &[], OWN, playing)
     }
 
     #[test]
@@ -228,11 +264,40 @@ mod tests {
     }
 
     #[test]
+    fn windows_bring_the_sound_of_what_their_application_has_started() {
+        let list = [
+            (1, 0, "explorer"),
+            (10, 1, "teams"),
+            (11, 10, "webview"),
+            (12, 11, "webview"),
+            (20, 1, "launcher"),
+            (21, 20, "game"),
+            (22, 21, "sound"),
+            (30, 1, "tray"),
+            (40, 20, "Discord"),
+            (41, 40, "helper"),
+        ];
+        let map = list.into_iter().map(|(pid, parent, name)| (pid, Process { parent, name: name.into() })).collect();
+        let check = |name: &str, windows: &[u32]| {
+            let s = AudioSelection::only(vec![Program { names: vec![name.into()], ..Default::default() }]);
+            plan(&s, &map, &[12, 22, 30, 41], windows, OWN, false)
+        };
+        assert_eq!(check("Teams", &[1, 10, 20, 21]), trees(&[12]));
+        assert_eq!(check("game", &[1, 10, 20, 21]), trees(&[22]));
+        // It has a window of its own, so it is not the launcher.
+        assert_eq!(check("launcher", &[1, 10, 20, 21]), []);
+        assert_eq!(check("launcher", &[1, 10, 20]), trees(&[22]), "but never Discord");
+        assert_eq!(check("explorer", &[1]), []);
+    }
+
+    #[test]
     fn circular_parents_do_not_hang() {
         let map: Processes =
             [(1, 2), (2, 1)].into_iter().map(|(pid, parent)| (pid, Process { parent, name: "a".into() })).collect();
-        let s = AudioSelection { mode: Mode::Only, include: vec!["a".into()], exclude: vec![], own: false };
-        plan(&s, &map, &[1, 2], OWN, false);
+        let s = AudioSelection { mode: Mode::Only, include: vec!["a".into()], exclude: vec![], ..Default::default() };
+        plan(&s, &map, &[1, 2], &[], OWN, false);
+        let b = Program { names: vec!["b".into()], ..Default::default() };
+        assert!(!is_part(&map, &[], 1, &b));
         tree_root(&map, 1);
     }
 

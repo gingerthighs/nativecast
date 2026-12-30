@@ -14,6 +14,8 @@ pub struct Profile {
     /// Empty if nothing is remembered.
     pub sources: Vec<String>,
     pub audio: AudioSelection,
+    /// Other choices for single pictures, by their names.
+    pub sounds: Vec<(String, AudioSelection)>,
     pub fps: u32,
     pub mbit: u32,
     /// Largest height that is transmitted, 0 for the original size.
@@ -27,24 +29,59 @@ const PREFIX: &str = "profile";
 /// Cannot be typed into a name.
 const SEPARATOR: char = '\t';
 
+/// Pictures come and go, so there may be more of these than pictures.
+pub const MAX_SOUNDS: usize = 16;
+
+fn load_audio<'a>(get: &dyn Fn(&str) -> Option<&'a str>) -> AudioSelection {
+    let list = |field| {
+        let names = get(field).unwrap_or_default().split(SEPARATOR);
+        names.filter(|n| !n.is_empty()).map(str::to_owned).collect()
+    };
+    AudioSelection {
+        mode: match get("audio") {
+            Some("off") => Mode::Off,
+            Some("only") => Mode::Only,
+            Some("auto") => Mode::Auto,
+            // Also what profiles from before `auto` mean.
+            _ => Mode::System,
+        },
+        include: list("include"),
+        exclude: list("exclude"),
+        own: get("own_sound") == Some("true"),
+        programs: Vec::new(),
+    }
+}
+
+fn save_audio(audio: &AudioSelection) -> [(&'static str, String); 4] {
+    let list = |names: &[String]| names.join(&SEPARATOR.to_string());
+    let mode = match audio.mode {
+        Mode::Auto => "auto",
+        Mode::System => "system",
+        Mode::Only => "only",
+        Mode::Off => "off",
+    };
+    [
+        ("audio", mode.into()),
+        ("include", list(&audio.include)),
+        ("exclude", list(&audio.exclude)),
+        ("own_sound", audio.own.to_string()),
+    ]
+}
+
 pub fn load(cfg: &Config) -> Vec<Profile> {
-    let list = |s: &str| s.split(SEPARATOR).filter(|n| !n.is_empty()).map(str::to_owned).collect();
     let read = |i: usize| {
         let get = |field: &str| cfg.get(&format!("{PREFIX}{i}.{field}"));
         let number = |field, default| get(field).and_then(|v| v.parse().ok()).unwrap_or(default);
         Some(Profile {
             name: get("name")?.to_owned(),
             sources: SOURCES.into_iter().filter_map(get).filter(|s| !s.is_empty()).map(str::to_owned).collect(),
-            audio: AudioSelection {
-                mode: match get("audio") {
-                    Some("off") => Mode::Off,
-                    Some("only") => Mode::Only,
-                    _ => Mode::System,
-                },
-                include: list(get("include").unwrap_or_default()),
-                exclude: list(get("exclude").unwrap_or_default()),
-                own: get("own_sound") == Some("true"),
-            },
+            audio: load_audio(&get),
+            sounds: (0..MAX_SOUNDS)
+                .filter_map(|k| {
+                    let get = |field: &str| cfg.get(&format!("{PREFIX}{i}.sound{k}.{field}"));
+                    Some((get("picture")?.to_owned(), load_audio(&get)))
+                })
+                .collect(),
             fps: number("fps", 60).clamp(*FPS.start(), *FPS.end()),
             mbit: number("mbit", 15).clamp(*MBIT.start(), *MBIT.end()),
             height: check_height(number("height", 0)),
@@ -55,26 +92,20 @@ pub fn load(cfg: &Config) -> Vec<Profile> {
 
 pub fn save(cfg: &mut Config, profiles: &[Profile]) {
     let entries = profiles.iter().enumerate().flat_map(|(i, p)| {
-        let list = |names: &[String]| names.join(&SEPARATOR.to_string());
         let rest = [
             ("name", p.name.clone()),
-            (
-                "audio",
-                match p.audio.mode {
-                    Mode::System => "system".into(),
-                    Mode::Only => "only".into(),
-                    Mode::Off => "off".into(),
-                },
-            ),
-            ("include", list(&p.audio.include)),
-            ("exclude", list(&p.audio.exclude)),
-            ("own_sound", p.audio.own.to_string()),
             ("fps", p.fps.to_string()),
             ("mbit", p.mbit.to_string()),
             ("height", p.height.to_string()),
         ];
         let sources = SOURCES.into_iter().zip(p.sources.iter().cloned());
-        sources.chain(rest).map(move |(field, value)| (format!("{PREFIX}{i}.{field}"), value))
+        let common = sources.chain(rest).chain(save_audio(&p.audio));
+        let common = common.map(move |(field, value)| (format!("{PREFIX}{i}.{field}"), value));
+        let sounds = p.sounds.iter().take(MAX_SOUNDS).enumerate().flat_map(move |(k, (picture, audio))| {
+            let fields = std::iter::once(("picture", picture.clone())).chain(save_audio(audio));
+            fields.map(move |(field, value)| (format!("{PREFIX}{i}.sound{k}.{field}"), value))
+        });
+        common.chain(sounds)
     });
     cfg.replace(PREFIX, entries);
 }
@@ -127,6 +158,7 @@ mod tests {
             name: name.into(),
             sources: vec!["a=b".into()],
             audio: AudioSelection::default(),
+            sounds: Vec::new(),
             fps: 60,
             mbit: 15,
             height: 0,
@@ -145,9 +177,11 @@ mod tests {
         custom.fps = 144;
         custom.height = 1080;
         custom.sources.push("window:app\ttitle".into());
+        custom.sounds = vec![("Firefox".into(), AudioSelection { mode: Mode::Off, ..custom.audio.clone() })];
         let mut nothing = profile("Ohne Bild");
         nothing.sources.clear();
         let mut all = vec![profile("Eins"), custom, nothing];
+        all[2].audio.mode = Mode::System;
         save(&mut cfg, &all);
         assert_eq!(load(&cfg), all);
         all.remove(0);
@@ -164,6 +198,7 @@ mod tests {
         cfg.set("profile0.mbit", "viel");
         assert_eq!((load(&cfg)[0].fps, load(&cfg)[0].mbit), (*FPS.start(), 15));
         assert!(!load(&cfg)[0].audio.own, "older profiles do not contain it");
+        assert_eq!(load(&cfg)[0].audio.mode, Mode::System, "what older profiles mean");
     }
 
     #[test]

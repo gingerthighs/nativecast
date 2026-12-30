@@ -1,12 +1,13 @@
 // Opens a page in an invisible browser and prints once a second what the viewer
 // reports about itself. The last line sums that up. Needs nothing but Node 22.
-// Usage: node browser.mjs BROWSER URL SECONDS SCREENSHOT.png
+// Usage: node browser.mjs BROWSER URL SECONDS SCREENSHOT.png [BUTTON]
+// Clicks the button for the sound BUTTON when half of the time is over.
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const [program, url, seconds, screenshot] = process.argv.slice(2);
+const [program, url, seconds, screenshot, button] = process.argv.slice(2);
 const profile = mkdtempSync(join(tmpdir(), "nativecast-browser-"));
 // A group of its own, so that its helpers end as well.
 const browser = spawn(program, [
@@ -49,12 +50,18 @@ async function run() {
   await call("Page.enable");
   await call("Page.navigate", { url });
   const reports = [];
+  const heard = (report) => report.sounds.filter((s) => s.heard).map((s) => s.name).join(",");
+  let before = "";
   // Counts from the first picture, which may take a while.
   for (let waited = 0; reports.length < Number(seconds) && waited < 60; waited++) {
     await sleep(1000);
     const report = await value("window.nativecast ? JSON.stringify(window.nativecast) : ''");
     if (report && JSON.parse(report).fps) reports.push(JSON.parse(report));
     if (report) console.log(report);
+    if (button && !before && reports.length >= seconds / 2) {
+      before = heard(reports.at(-1));
+      await value(`[...document.querySelectorAll("#sounds button")].find((b) => b.textContent.includes(${JSON.stringify(button)})).click()`);
+    }
   }
   const picture = await call("Page.captureScreenshot", { format: "png" });
   writeFileSync(screenshot, Buffer.from(picture.data, "base64"));
@@ -67,6 +74,7 @@ async function run() {
   return {
     path: reports.at(-1).path, fps: rates[Math.floor(rates.length / 2)] ?? 0,
     peak: Math.max(...reports.map((r) => r.peak ?? 0)), audioPackets: reports.at(-1).audioPackets,
+    before, after: heard(reports.at(-1)), lastPeak: reports.at(-1).peak,
   };
 }
 

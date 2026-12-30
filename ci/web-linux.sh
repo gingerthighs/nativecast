@@ -59,7 +59,7 @@ server() {
 # host NAME KEY [OPTIONS]: streams color bars and sound, sets $code.
 host() {
   code=
-  printf 'web_url=%s\nrelay_key=%s\nname=Testhost\n' "$page" "$2" > "$HOME/$1"
+  printf 'web_url=%s\nrelay_key=%s\nname=Testhost\n%s' "$page" "$2" "${settings:-}" > "$HOME/$1"
   NATIVECAST_CONFIG=$HOME/$1 "$bin" share --test-pattern --mbit 12 --seconds 90 "${@:3}" > "$out/$1.txt" 2>&1 &
   wait_for_code "$1"
 }
@@ -87,7 +87,7 @@ last() { grep '^Playing' "$out/$1.txt" | tail -n 1; }
 fps() { last "$1" | grep -o '[0-9.]* fps' | cut -d' ' -f1; }
 colors() { magick "$1" -resize 25% -colors 32 -unique-colors -format %w info: 2>/dev/null; }
 # Invisible browsers draw about 30 times a second, visible ones show all 60.
-browser() { "$node" ci/browser.mjs "$chrome" "$page/t/$code$2" "$3" "$out/$1.png" > "$out/$1.txt" 2>&1; tail -n 1 "$out/$1.txt"; }
+browser() { "$node" ci/browser.mjs "$chrome" "$page/t/$code$2" "$3" "$out/$1.png" ${4:+"$4"} > "$out/$1.txt" 2>&1; tail -n 1 "$out/$1.txt"; }
 field() { "$node" -p "const v = JSON.parse(process.argv[1] || '{}')[process.argv[2]]; v ?? ''" "$1" "$2" 2>/dev/null; }
 
 docker build -q -t "$image" -f - web > "$out/image.txt" 2>&1 <<'DOCKERFILE' || { cat "$out/image.txt"; bad "Image lässt sich nicht bauen"; exit 1; }
@@ -160,6 +160,20 @@ check "Browser über das eigene Relay: 25 fps oder mehr" at_least "$(field "$res
 # The bitrate falls to about 1 Mbit/s after a while, since the picture hardly changes.
 check "Browser über das eigene Relay: Daten gehen hindurch (MB)" at_least "$(since "$before")" 0.7
 check "Browser über das eigene Relay: Bild stimmt (Farben)" at_least "$(colors "$out/browser-relay.png")" 7
+kill $host_pid
+
+# A monitor with everything and a window with the sound of Firefox.
+settings='profile0.name=Sounds
+profile0.audio=auto
+profile0.sound0.picture=Bild 2
+profile0.sound0.audio=only
+profile0.sound0.include=Firefox
+' host sounds-host "$RELAY_KEY" --test-patterns 360,480 --profile Sounds
+result=$(browser browser-sounds "" 10 "Bild 1")
+check "Browser mit mehreren Tönen: zuerst nur der Monitor" equal "$(field "$result" before)" "Bild 1"
+check "Browser mit mehreren Tönen: ohne ihn das Programm" equal "$(field "$result" after)" "Bild 2"
+check "Browser mit mehreren Tönen: es ist zu hören (Pegel)" at_least "$(field "$result" lastPeak)" 0.3
+check "Browser mit mehreren Tönen: aber nicht doppelt (Pegel)" below "$(field "$result" lastPeak)" 0.7
 kill $tone_pid $host_pid
 
 host wrong-host wrong-key --no-audio

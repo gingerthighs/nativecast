@@ -4,6 +4,7 @@
 //! KWin adds the application to the name of the PipeWire stream. Elsewhere it
 //! stays at "Fenster".
 
+use crate::audio_select::Program;
 use anyhow::{Result, anyhow};
 use pipewire::{
     self as pw,
@@ -70,8 +71,10 @@ impl Monitor {
 }
 
 /// Names for all pictures of a session, each of them different. Nothing where
-/// not even the kind is known. Takes a moment and blocks the calling thread.
-pub fn find(hints: &[Hint]) -> Vec<Option<String>> {
+/// not even the kind is known. For windows also the application, if the desktop
+/// tells it. Takes a moment and blocks the calling thread, which has to belong to the
+/// runtime.
+pub fn find(hints: &[Hint]) -> Vec<(Option<String>, Option<Program>)> {
     let monitors = monitors().unwrap_or_default();
     let nodes: Vec<_> = hints.iter().map(|h| h.node).collect();
     let streams = stream_names(&nodes).unwrap_or_else(|e| {
@@ -79,7 +82,73 @@ pub fn find(hints: &[Hint]) -> Vec<Option<String>> {
         HashMap::new()
     });
     let stream = |h: &Hint| streams.get(&h.node).map(String::as_str);
-    distinct(hints.iter().map(|h| name(h, stream(h), &monitors, &application)).collect())
+    let names = distinct(hints.iter().map(|h| name(h, stream(h), &monitors, &application)).collect());
+    let ids: Vec<_> = hints.iter().map(|h| stream(h)?.strip_prefix(KWIN).filter(|_| h.window == Some(true))).collect();
+    let windows = match ids.iter().any(Option::is_some) {
+        true => tokio::runtime::Handle::current().block_on(windows_in_time()).unwrap_or_else(|e| {
+            eprintln!("Programme der Fenster: {e:#}");
+            Vec::new()
+        }),
+        false => Vec::new(),
+    };
+    names.into_iter().zip(ids).map(|(name, id)| (name.clone(), id.and_then(|id| program(id, name, &windows)))).collect()
+}
+
+/// A window as KWin describes it.
+#[derive(Clone, Default, Debug)]
+struct Window {
+    /// Its application, by menu entry and by class.
+    ids: [String; 2],
+    process: u32,
+}
+
+/// Names matter more than this, and [`find`] has to be quick.
+const ANSWER_TIME: Duration = Duration::from_millis(500);
+
+/// All windows. Only KDE answers.
+async fn windows() -> Result<Vec<Window>> {
+    use ashpd::zbus::{Connection, OwnedVariant};
+    type Match = (String, String, String, i32, f64, HashMap<String, OwnedVariant>);
+    let bus = Connection::session().await?;
+    let kwin = async |path: &str, interface: &str, method: &str, text: &str| {
+        bus.call_method(Some("org.kde.KWin"), path, Some(interface), method, &(text,)).await
+    };
+    let reply = kwin("/WindowsRunner", "org.kde.krunner1", "Match", "").await?;
+    let mut ids: Vec<String> = Vec::new();
+    for (id, ..) in reply.body().deserialize::<Vec<Match>>()? {
+        // In front of it is what to do with the window.
+        let id = id.split_once('_').map_or(id.clone(), |(_, id)| id.to_owned());
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    let describe = |info: HashMap<String, OwnedVariant>| {
+        let text = |key: &str| info.get(key).and_then(|v| v.downcast_ref::<String>().ok()).unwrap_or_default();
+        let process = info.get("pid")?.downcast_ref::<i32>().ok()?;
+        Some(Window { ids: [text("desktopFile"), text("resourceClass")], process: process.try_into().ok()? })
+    };
+    let mut windows = Vec::new();
+    for id in ids {
+        // Some may be closed by now.
+        let Ok(reply) = kwin("/KWin", "org.kde.KWin", "getWindowInfo", &id).await else { continue };
+        windows.extend(reply.body().deserialize().ok().and_then(describe));
+    }
+    Ok(windows)
+}
+
+async fn windows_in_time() -> Result<Vec<Window>> {
+    tokio::time::timeout(ANSWER_TIME, windows()).await?
+}
+
+/// The application with this id. Several windows of it cannot be told apart.
+fn program(id: &str, name: Option<String>, windows: &[Window]) -> Option<Program> {
+    let id = id.strip_suffix(".desktop").unwrap_or(id);
+    let (own, others): (Vec<_>, Vec<_>) = windows.iter().partition(|w| w.ids.iter().any(|i| i == id));
+    let processes: Vec<u32> = own.iter().map(|w| w.process).collect();
+    let others = others.iter().map(|w| w.process).filter(|p| !processes.contains(p)).collect();
+    let mut names = vec![id.to_owned()];
+    names.extend(name.filter(|n| n != id));
+    (!id.is_empty()).then_some(Program { names, processes, others })
 }
 
 fn name(
@@ -334,6 +403,28 @@ mod tests {
     }
 
     #[test]
+    fn a_window_leads_to_the_processes_of_its_application() {
+        let window = |file: &str, class: &str, process| Window { ids: [file.into(), class.into()], process };
+        let windows = [
+            window("firefox", "firefox", 10),
+            window("steam", "steam", 20),
+            window("", "steam_app_236390", 30),
+            window("firefox", "firefox", 11),
+        ];
+        let firefox = program("firefox", Some("Firefox".into()), &windows).unwrap();
+        assert_eq!(firefox.names, ["firefox", "Firefox"]);
+        assert_eq!((&firefox.processes[..], &firefox.others[..]), (&[10, 11][..], &[20, 30][..]));
+        // A game that Steam has started is not Steam.
+        let steam = program("steam", None, &windows).unwrap();
+        assert!(steam.owns([25, 20, 1]) && !steam.owns([31, 30, 20, 1]) && !steam.owns([5, 1]));
+        let game = program("steam_app_236390", None, &windows).unwrap();
+        assert!(game.owns([31, 30, 20, 1]) && !game.owns([25, 20, 1]));
+        assert!(program("", None, &windows).is_none());
+        // By its name at least.
+        assert_eq!(program("mpv", None, &[]).unwrap().names, ["mpv"]);
+    }
+
+    #[test]
     fn every_name_is_given_only_once() {
         let names = ["A", "A 2", "A", "B"].map(|n| Some(n.to_owned()));
         let names: Vec<_> = distinct(names.into()).into_iter().flatten().collect();
@@ -344,6 +435,9 @@ mod tests {
     #[test]
     #[ignore = "needs a desktop"]
     fn show_names_of_this_desktop() {
+        let rt = crate::runtime();
+        let _guard = rt.enter();
+        println!("{:#?}", rt.block_on(windows_in_time()));
         let node = std::env::var("NODE").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
         println!("{:#?}", monitors());
         for window in [false, true] {

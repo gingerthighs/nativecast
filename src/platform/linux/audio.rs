@@ -37,7 +37,7 @@ use std::{
     collections::HashMap,
     rc::Rc,
     sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
         mpsc,
     },
     time::Duration,
@@ -82,6 +82,8 @@ struct App {
     binary: String,
     chat: bool,
     own: bool,
+    /// 0 if it is not known.
+    pid: u32,
 }
 
 struct Port {
@@ -140,6 +142,7 @@ impl Playback {
             chat: is_chat(&all),
             own: own.pid == me || client.pid == me || all.contains("nativecast"),
             binary,
+            pid,
         }
     }
 }
@@ -159,6 +162,16 @@ fn friendly_name(app: &str, binary: &str, node: &str, pid: u32) -> String {
     let alsa = app.strip_prefix("PipeWire ALSA [").and_then(|a| a.strip_suffix(']')).unwrap_or(app);
     let names = [game.as_deref().unwrap_or_default(), binary, alsa, node];
     names.into_iter().find(|n| !n.is_empty()).unwrap_or_default().to_owned()
+}
+
+/// A process and everything it descends from, except the first one of the system.
+fn ancestors(pid: u32) -> impl Iterator<Item = u32> {
+    let parent = |pid: &u32| {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // The name in front of it may contain anything.
+        stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+    };
+    std::iter::successors(Some(pid), parent).take_while(|&p| p > 1).take(32)
 }
 
 /// Name of the Windows program that a Wine process runs.
@@ -182,7 +195,10 @@ impl Graph {
         let app = p.app(&self.clients);
         let wants = match app.own {
             true => selection.own && selection.mode != Mode::Off,
-            false => selection.wants(&[&app.name, &app.binary], app.chat),
+            false => {
+                selection.wants(&[&app.name, &app.binary], app.chat)
+                    || (app.pid != 0 && selection.programs.iter().any(|p| p.owns(ancestors(app.pid))))
+            }
         };
         if p.relay || !wants {
             return false;
@@ -441,8 +457,11 @@ fn pipewire_thread(
     let main_loop = session.main_loop.clone();
     let _quit = quit.attach(session.main_loop.loop_(), move |_| main_loop.quit());
 
-    let mixer_name = format!("nativecast-mixer-{}", std::process::id());
-    let capture_name = format!("nativecast-capture-{}", std::process::id());
+    // Several sounds can be recorded at the same time.
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let unique = format!("{}-{}", std::process::id(), COUNT.fetch_add(1, Relaxed));
+    let mixer_name = format!("nativecast-mixer-{unique}");
+    let capture_name = format!("nativecast-capture-{unique}");
     let _mixer = session
         .core
         .create_object::<Node>(
@@ -531,12 +550,12 @@ mod tests {
 
     fn only(entries: &[&str]) -> AudioSelection {
         let include = entries.iter().map(|e| e.to_string()).collect();
-        AudioSelection { mode: Mode::Only, include, exclude: vec![], own: false }
+        AudioSelection { mode: Mode::Only, include, exclude: vec![], ..Default::default() }
     }
 
     fn without(entries: &[&str]) -> AudioSelection {
         let exclude = entries.iter().map(|e| e.to_string()).collect();
-        AudioSelection { mode: Mode::System, include: vec![], exclude, own: false }
+        AudioSelection { mode: Mode::System, include: vec![], exclude, ..Default::default() }
     }
 
     /// Firefox (1) plays into a mixer channel (10), which passes it on (2) to the speakers (11).

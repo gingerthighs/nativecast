@@ -1,7 +1,7 @@
 //! Host side: one encoder for each picture, fanned out to all connected viewers.
 
 use crate::{
-    audio_select::{AudioSelection, Mode},
+    audio_select::{self, AudioSelection, Mode, PictureSound, Sound},
     clock::now_us,
     door::Door,
     friends::Guest,
@@ -59,6 +59,8 @@ pub struct Settings {
     /// Never send more than this, whatever viewers ask for.
     pub limit: Limit,
     pub audio: AudioSelection,
+    /// What the host has chosen for single pictures, by their names.
+    pub sounds: Vec<(String, AudioSelection)>,
 }
 
 #[derive(Clone, Debug)]
@@ -96,6 +98,8 @@ pub struct PictureStatus {
     pub name: String,
     /// Whether a viewer sees it at the moment.
     pub watched: bool,
+    /// What belongs to it if the host chooses nothing else.
+    pub natural: Option<PictureSound>,
     /// Resolution and encoder name while encoding.
     pub format: Option<(u32, u32, String)>,
     pub error: Option<String>,
@@ -116,6 +120,7 @@ struct Picture {
     number: u8,
     source: SourceId,
     capture: Capture,
+    natural: PictureSound,
     ctl: VideoCtl,
     preview: Preview,
     status: Mutex<PictureStatus>,
@@ -128,6 +133,7 @@ impl Picture {
         Self {
             number,
             source,
+            natural: capture.sound(),
             capture,
             ctl: Default::default(),
             preview: Default::default(),
@@ -171,6 +177,10 @@ pub struct Viewer {
     /// Round-trip time in ms on a direct web path.
     pub direct_rtt: AtomicU32,
     audio: mpsc::Sender<AudioPacket>,
+    /// The sounds it has asked for, see [`proto::SOUNDS`].
+    asked: Mutex<Vec<u8>>,
+    /// What it can choose from, and what it gets at the moment.
+    sounds: Mutex<(Vec<Sound>, Vec<u8>)>,
     /// The pictures this viewer may see, with their names.
     lanes: Mutex<Vec<(Arc<Lane>, String)>>,
     /// Tells whoever sends them that the lanes are different ones.
@@ -275,6 +285,33 @@ impl Viewer {
     pub fn pictures_text(&self) -> String {
         let lanes = self.lanes.lock().unwrap();
         proto::pictures_text(&lanes.iter().map(|(l, name)| (l.picture, name.clone())).collect::<Vec<_>>())
+    }
+
+    /// The content of a message about the sounds, see [`proto::SOUNDS`].
+    pub fn sounds_text(&self) -> String {
+        let list: Vec<_> = self.sounds.lock().unwrap().0.iter().map(|s| (s.number, s.whole, s.name.clone())).collect();
+        proto::sounds_text(if list.len() > 1 { &list } else { &[] })
+    }
+
+    /// Finds out what it gets of all `sounds`. Returns whatever is needed for that.
+    fn choose_sounds(&self, sounds: &[Sound]) -> Vec<(u8, AudioSelection)> {
+        let asked = self.asked.lock().unwrap().clone();
+        let wanted: Vec<_> =
+            sounds.iter().filter(|s| asked.contains(&s.number)).map(|s| (s.number, s.selection.clone())).collect();
+        // Whoever only knows a single sound gets everything in it. The same goes for a
+        // moment if the pictures have changed.
+        let wanted = match audio_select::together(sounds) {
+            Some(all) if asked.is_empty() || (wanted.is_empty() && asked != [0]) => vec![(0, all)],
+            _ => wanted,
+        };
+        let mut current = self.sounds.lock().unwrap();
+        let changed = current.0 != sounds;
+        *current = (sounds.to_vec(), wanted.iter().map(|(number, _)| *number).collect());
+        drop(current);
+        if changed {
+            self.changed.notify_one();
+        }
+        wanted
     }
 
     fn lane(&self, picture: u8) -> Option<Arc<Lane>> {
@@ -459,7 +496,7 @@ impl Share {
     pub fn status(&self) -> ShareStatus {
         let status = |p: &Arc<Picture>| {
             let watched = self.demand(p.number).is_some();
-            PictureStatus { watched, ..p.status.lock().unwrap().clone() }
+            PictureStatus { watched, natural: Some(p.natural.clone()), ..p.status.lock().unwrap().clone() }
         };
         let pictures = self.pictures.lock().unwrap().iter().map(status).collect();
         ShareStatus { pictures, ..self.status.lock().unwrap().clone() }
@@ -557,6 +594,8 @@ impl Share {
             numbered,
             direct_rtt: AtomicU32::new(0),
             audio,
+            asked: Default::default(),
+            sounds: Default::default(),
             lanes: Default::default(),
             changed: Notify::new(),
             sizes: Mutex::new(sizes),
@@ -582,6 +621,8 @@ impl Share {
                     p.request_key();
                 }
             }
+            // Taken care of by `supervise`.
+            Wish::Sounds(numbers) => *viewer.asked.lock().unwrap() = numbers,
             Wish::Size(number, size) => {
                 let pictures = self.pictures.lock().unwrap();
                 let hidden: Vec<_> = pictures.iter().filter(|p| viewer.size(p.number).is_none()).collect();
@@ -649,10 +690,48 @@ impl Share {
         (overrun, backlog)
     }
 
-    fn push_audio(&self, packet: AudioPacket) {
+    /// Passes a sound on to those who get it. It is recorded once for all of them,
+    /// even if they know it by different numbers.
+    fn push_audio(&self, selection: &AudioSelection, packet: AudioPacket) {
         for v in self.viewers.lock().unwrap().iter() {
-            let _ = v.audio.try_send(packet.clone());
+            let (sounds, gets) = &*v.sounds.lock().unwrap();
+            let together = gets.contains(&0).then(|| audio_select::together(sounds)).flatten();
+            let single = sounds.iter().find(|s| gets.contains(&s.number) && s.selection == *selection);
+            let number = match single {
+                Some(s) => s.number,
+                None if together.as_ref() == Some(selection) => 0,
+                None => continue,
+            };
+            let _ = v.audio.try_send(AudioPacket { sound: number, ..packet.clone() });
         }
+    }
+
+    /// Tells every viewer what there is to hear, and returns what has to be recorded.
+    fn update_sounds(&self, settings: &Settings) -> Vec<AudioSelection> {
+        let of = |p: &Arc<Picture>| {
+            let name = p.status.lock().unwrap().name.clone();
+            let selection = match settings.audio.mode {
+                Mode::Auto => {
+                    let chosen = settings.sounds.iter().find(|(n, _)| *n == name).map(|(_, s)| s);
+                    audio_select::of_picture(&settings.audio, chosen, &p.natural)
+                }
+                // The same for all of them.
+                _ => settings.audio.clone(),
+            };
+            (p.number, name, selection)
+        };
+        let pictures: Vec<_> = self.pictures.lock().unwrap().iter().map(of).collect();
+        let mut needed: Vec<AudioSelection> = Vec::new();
+        for v in self.viewers.lock().unwrap().iter() {
+            // Nobody hears what belongs to pictures that they may not see.
+            let sounds = audio_select::sounds(pictures.iter().filter(|(n, ..)| v.lane(*n).is_some()).cloned());
+            for (_, selection) in v.choose_sounds(&sounds) {
+                if !needed.contains(&selection) {
+                    needed.push(selection);
+                }
+            }
+        }
+        needed
     }
 }
 
@@ -665,7 +744,7 @@ impl Share {
         #[cfg(target_os = "linux")]
         let source = SourceId::TestPattern(360);
         let audio = AudioSelection { mode: Mode::Off, ..Default::default() };
-        let settings = Settings { fps: 30, bitrate: 1_000_000, limit: Limit::NONE, audio };
+        let settings = Settings { fps: 30, bitrate: 1_000_000, limit: Limit::NONE, audio, sounds: vec![] };
         Self::start(rt, ShareConfig { sources: vec![source], settings, remember: None }, || {})
     }
 
@@ -781,6 +860,7 @@ async fn write_pictures(viewer: &Arc<Viewer>, send: &mut SendStream) -> Result<(
         let lanes = viewer.lanes();
         if viewer.numbered {
             send.write_all(&proto::message(proto::PICTURES, viewer.pictures_text().as_bytes())).await?;
+            send.write_all(&proto::message(proto::SOUNDS, viewer.sounds_text().as_bytes())).await?;
         }
         running.retain(|(lane, writer): &(Arc<Lane>, tokio::task::AbortHandle)| {
             let stays = lanes.iter().any(|l| Arc::ptr_eq(l, lane));
@@ -820,7 +900,7 @@ async fn write_video(viewer: Arc<Viewer>, lane: Arc<Lane>, mut packets: Packets)
             epoch = Some(s);
         }
         let Some(Epoch(s)) = &mut epoch else { continue };
-        let header = proto::media_header(packet.pts_us, packet.key, packet.data.len());
+        let header = proto::media_header(packet.pts_us, packet.key as u8, packet.data.len());
         let write = async {
             s.write_all(&header).await?;
             s.write_chunk(packet.data).await
@@ -842,7 +922,7 @@ async fn write_audio(conn: &Connection, mut rx: mpsc::Receiver<AudioPacket>) -> 
     s.set_priority(1)?;
     s.write_all(&[proto::STREAM_AUDIO]).await?;
     while let Some(p) = rx.recv().await {
-        s.write_all(&proto::media_header(p.pts_us, true, p.data.len())).await?;
+        s.write_all(&proto::media_header(p.pts_us, p.sound, p.data.len())).await?;
         s.write_chunk(p.data).await?;
     }
     Ok(())
@@ -941,7 +1021,10 @@ impl Encoder {
     }
 }
 
+/// Records one of the sounds.
 struct AudioTask {
+    needed: Instant,
+    error: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
     thread: JoinHandle<()>,
 }
@@ -953,17 +1036,16 @@ async fn wait_for<T>(thread: &JoinHandle<T>) {
 }
 
 impl AudioTask {
-    fn start(share: &Arc<Share>, selection: &AudioSelection) -> Option<Self> {
-        if selection.mode == Mode::Off {
-            return None;
-        }
+    fn start(share: &Arc<Share>, selection: &AudioSelection) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let (share, selection, stop2) = (Arc::downgrade(share), selection.clone(), stop.clone());
+        let error = Arc::new(Mutex::new(None));
+        let (share, selection) = (Arc::downgrade(share), selection.clone());
+        let (stop2, error2) = (stop.clone(), error.clone());
         let thread = std::thread::Builder::new()
             .name("audio-capture".into())
-            .spawn(move || run_audio(share, &selection, &stop2))
+            .spawn(move || run_audio(share, &selection, &stop2, &error2))
             .expect("spawn audio thread");
-        Some(Self { stop, thread })
+        Self { needed: Instant::now(), error, stop, thread }
     }
 
     async fn stop(self) {
@@ -1018,7 +1100,7 @@ async fn supervise(share: Arc<Share>, remember: Option<String>) {
         }
     }
     let mut encoders: Vec<Encoder> = Vec::new();
-    let mut audio: Option<AudioTask> = None;
+    let mut audio: Vec<(AudioSelection, AudioTask)> = Vec::new();
     let mut last_viewer = Instant::now();
     // Whether there are viewers, or were a moment ago.
     let mut serving = false;
@@ -1069,13 +1151,12 @@ async fn supervise(share: Arc<Share>, remember: Option<String>) {
             wanted = now;
             wanted_since = Instant::now();
         }
-        let (mut new_video, mut new_audio) = (false, false);
+        let mut new_video = false;
         if wanted != active && wanted_since.elapsed() >= SETTLE {
             if wanted.bitrate != active.bitrate {
                 rate = RateControl::new(wanted.bitrate);
             }
             new_video = wanted.fps != active.fps;
-            new_audio = wanted.audio != active.audio;
             active = wanted.clone();
         }
 
@@ -1109,15 +1190,19 @@ async fn supervise(share: Arc<Share>, remember: Option<String>) {
             e.update(&share, active.fps, new_video).await;
         }
 
-        if new_audio || last_viewer.elapsed() > LINGER {
-            if let Some(a) = audio.take() {
-                a.stop().await;
+        let needed = share.update_sounds(&active);
+        audio.iter_mut().filter(|(s, _)| needed.contains(s)).for_each(|(_, task)| task.needed = Instant::now());
+        for i in (0..audio.len()).rev().filter(|&i| audio[i].1.needed.elapsed() > LINGER).collect::<Vec<_>>() {
+            audio.remove(i).1.stop().await;
+        }
+        for selection in needed {
+            if !audio.iter().any(|(s, _)| *s == selection) {
+                let task = AudioTask::start(&share, &selection);
+                audio.push((selection, task));
             }
-            share.status.lock().unwrap().audio_error = None;
         }
-        if watched && audio.is_none() {
-            audio = AudioTask::start(&share, &active.audio);
-        }
+        let error = audio.iter().find_map(|(_, task)| task.error.lock().unwrap().clone());
+        share.status.lock().unwrap().audio_error = error;
 
         let elapsed = last_rate.elapsed();
         if elapsed >= Duration::from_secs(1) {
@@ -1131,18 +1216,16 @@ async fn supervise(share: Arc<Share>, remember: Option<String>) {
         }
     }
     encoders.iter().for_each(|e| e.picture.ctl.stop.store(true, Relaxed));
-    if let Some(a) = audio {
+    for (_, a) in audio {
         a.stop.store(true, Relaxed);
     }
 }
 
-fn run_audio(share: Weak<Share>, selection: &AudioSelection, stop: &AtomicBool) {
+fn run_audio(share: Weak<Share>, selection: &AudioSelection, stop: &AtomicBool, error: &Mutex<Option<String>>) {
     let mut encoder = match OpusBlocks::new() {
         Ok(e) => e,
         Err(e) => {
-            if let Some(s) = share.upgrade() {
-                s.status.lock().unwrap().audio_error = Some(format!("{e:#}"));
-            }
+            *error.lock().unwrap() = Some(format!("{e:#}"));
             return;
         }
     };
@@ -1150,13 +1233,14 @@ fn run_audio(share: Weak<Share>, selection: &AudioSelection, stop: &AtomicBool) 
         let result = platform::run_audio(selection, stop, &mut |samples, pts| {
             encoder.push(samples, pts, |p| {
                 if let Some(s) = share.upgrade() {
-                    s.push_audio(p);
+                    s.push_audio(selection, p);
                 }
             })
         });
-        let Some(s) = share.upgrade() else { return };
-        s.status.lock().unwrap().audio_error = result.err().map(|e| format!("{e:#}"));
-        drop(s);
+        *error.lock().unwrap() = result.err().map(|e| format!("{e:#}"));
+        if share.strong_count() == 0 {
+            return;
+        }
         for _ in 0..20 {
             if !stop.load(Relaxed) {
                 std::thread::sleep(Duration::from_millis(100));
@@ -1193,7 +1277,7 @@ impl OpusBlocks {
         while self.pending.len() - used >= BLOCK_SAMPLES {
             let block = &self.pending[used..used + BLOCK_SAMPLES];
             if let Ok(n) = self.encoder.encode_float(block, &mut self.out) {
-                emit(AudioPacket { pts_us: self.pending_pts, data: Bytes::copy_from_slice(&self.out[..n]) });
+                emit(AudioPacket { sound: 0, pts_us: self.pending_pts, data: Bytes::copy_from_slice(&self.out[..n]) });
             }
             used += BLOCK_SAMPLES;
             self.pending_pts += samples_to_us(BLOCK_SAMPLES);
@@ -1302,9 +1386,14 @@ mod tests {
         use crate::{net::Node, watch::*};
         let rt = crate::runtime();
         let (host, viewer) = (Node::for_test(&rt, "host"), Node::for_test(&rt, "viewer"));
-        let only =
-            |app: &str| AudioSelection { mode: Mode::Only, include: vec![app.into()], exclude: vec![], own: false };
-        let mut settings = Settings { fps: 30, bitrate: 5_000_000, limit: Limit::NONE, audio: only("firefox") };
+        let only = |app: &str| AudioSelection {
+            mode: Mode::Only,
+            include: vec![app.into()],
+            exclude: vec![],
+            ..Default::default()
+        };
+        let mut settings =
+            Settings { fps: 30, bitrate: 5_000_000, limit: Limit::NONE, audio: only("firefox"), sounds: vec![] };
         let sources = vec![SourceId::TestPattern(720)];
         let share =
             Share::start(rt.handle(), ShareConfig { sources, settings: settings.clone(), remember: None }, || {});
@@ -1373,7 +1462,7 @@ mod tests {
         let rt = crate::runtime();
         let node = |name: &str| Node::for_test(&rt, name);
         let audio = AudioSelection { mode: Mode::Off, ..Default::default() };
-        let mut settings = Settings { fps: 10, bitrate: 3_000_000, limit: Limit::NONE, audio };
+        let mut settings = Settings { fps: 10, bitrate: 3_000_000, limit: Limit::NONE, audio, sounds: vec![] };
         let sources = vec![SourceId::TestPattern(1440)];
         let cfg = ShareConfig { sources, settings: settings.clone(), remember: None };
         let share = Share::start(rt.handle(), cfg, || {});
@@ -1436,7 +1525,7 @@ mod tests {
         use crate::{net::Node, watch::*};
         let rt = crate::runtime();
         let audio = AudioSelection { mode: Mode::System, ..Default::default() };
-        let settings = Settings { fps: 10, bitrate: 3_000_000, limit: Limit::NONE, audio };
+        let settings = Settings { fps: 10, bitrate: 3_000_000, limit: Limit::NONE, audio, sounds: vec![] };
         let sources = vec![SourceId::TestPattern(720)];
         let share = Share::start(rt.handle(), ShareConfig { sources, settings, remember: None }, || {});
         let host = Node::for_test(&rt, "host");
@@ -1510,8 +1599,8 @@ mod tests {
                 others.push(stream);
                 continue;
             }
-            while let Some((pts_us, key, data)) = proto::read_media(&mut stream, proto::STREAM_VIDEO).await? {
-                decoder.decode(&VideoPacket { pts_us, key, data })?;
+            while let Some((pts_us, mark, data)) = proto::read_media(&mut stream, proto::STREAM_VIDEO).await? {
+                decoder.decode(&VideoPacket { pts_us, key: mark != 0, data })?;
             }
         }
     }
@@ -1529,7 +1618,7 @@ mod tests {
         friends[1].first_only = true;
         host.friends.set(friends.to_vec());
         let audio = AudioSelection { mode: Mode::Off, ..Default::default() };
-        let settings = Settings { fps: 10, bitrate: 1_500_000, limit: Limit::NONE, audio };
+        let settings = Settings { fps: 10, bitrate: 1_500_000, limit: Limit::NONE, audio, sounds: vec![] };
         let [p360, p480, p540, p720] = [360, 480, 540, 720].map(SourceId::TestPattern);
         let cfg = ShareConfig { sources: vec![p360, p720], settings, remember: None };
         let share = Share::start(rt.handle(), cfg, || {});
@@ -1596,6 +1685,97 @@ mod tests {
         share.wait_for_end();
     }
 
+    /// Run by ci/e2e-linux.sh, where Firefox is loud and mpv is quiet.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs an encoder and PipeWire"]
+    fn every_picture_has_its_own_sound() {
+        /// Each sound with its loudest sample.
+        type Peaks = [(u8, f32)];
+        use crate::{friends::Friend, net::Node, watch::*};
+        let rt = crate::runtime();
+        let node = |name: &str| Node::for_test(&rt, name);
+        let host = node("host");
+        let mut friends = ["Anna", "Ben"].map(|name| Friend::new(name.into()));
+        friends[1].first_only = true;
+        host.friends.set(friends.to_vec());
+        let only = |app: &str| AudioSelection {
+            mode: Mode::Only,
+            include: vec![app.into()],
+            exclude: vec![],
+            ..Default::default()
+        };
+        let sounds = vec![("Bild 2".to_owned(), only("firefox")), ("Bild 3".to_owned(), only("mpv"))];
+        let mut settings =
+            Settings { fps: 10, bitrate: 1_500_000, limit: Limit::NONE, audio: Default::default(), sounds };
+        let sources = [360, 480, 540].map(SourceId::TestPattern).to_vec();
+        let cfg = ShareConfig { sources, settings: settings.clone(), remember: None };
+        let share = Share::start(rt.handle(), cfg, || {});
+        host.set_share(Some(share.clone()));
+        let watches = [0, 1].map(|i| Watch::new(host.code(&friends[i]), || {}));
+        for (watch, name) in watches.iter().zip(["anna", "ben"]) {
+            watch.set_volume(0.0);
+            rt.spawn(run(watch.clone(), node(name)));
+        }
+        let [anna, ben] = &watches;
+        // What arrives within a second, by number: the loudest sample of each sound.
+        let arrives = |watch: &Watch| {
+            watch.peaks.lock().unwrap().clear();
+            std::thread::sleep(Duration::from_secs(1));
+            let mut peaks: Vec<_> = watch.peaks.lock().unwrap().iter().map(|(n, p)| (*n, *p)).collect();
+            peaks.sort_by_key(|(n, _)| *n);
+            peaks
+        };
+        let loud = |p: f32| (0.4..0.6).contains(&p);
+        let quiet = |p: f32| (0.05..0.15).contains(&p);
+        let wait = |what: &str, watch: &Watch, done: &dyn Fn(&Peaks) -> bool| {
+            let start = Instant::now();
+            loop {
+                let peaks = arrives(watch);
+                if done(&peaks) {
+                    println!("{what}: {} ms, {peaks:?}", start.elapsed().as_millis());
+                    return;
+                }
+                assert!(start.elapsed() < Duration::from_secs(20), "{what}: {peaks:?} {:?}", share.status());
+            }
+        };
+
+        // The first picture is a monitor and has everything, so the others are not needed.
+        wait("everything", anna, &|p| matches!(p, [(1, p)] if *p > 0.3));
+        let list: Vec<_> = anna.sounds().iter().map(|s| (s.number, s.whole, s.name.clone())).collect();
+        assert_eq!(list, [(1, true, "Bild 1".into()), (2, false, "Bild 2".into()), (3, false, "Bild 3".into())]);
+        // Whoever only sees one picture has nothing to choose from.
+        wait("a single sound", ben, &|p| matches!(p, [(0, p)] if *p > 0.3));
+        assert!(ben.sounds().is_empty());
+
+        let sounds = anna.sounds();
+        anna.set_heard(&sounds[0], false);
+        wait("one for each", anna, &|p| matches!(p, [(2, a), (3, b)] if loud(*a) && quiet(*b)));
+        anna.set_heard(&sounds[1], false);
+        wait("only the last one", anna, &|p| matches!(p, [(3, p)] if quiet(*p)));
+        anna.set_heard(&sounds[2], false);
+        wait("nothing", anna, &|p| p.is_empty());
+        anna.set_heard(&sounds[0], true);
+        wait("everything again", anna, &|p| matches!(p, [(1, p)] if *p > 0.3));
+        assert!(!anna.hears(&sounds[1]) && !anna.hears(&sounds[2]));
+
+        // Ben must not hear what belongs to pictures that he cannot see.
+        settings.sounds.push(("Bild 1".into(), only("mpv")));
+        share.set_settings(settings.clone());
+        wait("the first picture's own sound", ben, &|p| matches!(p, [(0, p)] if quiet(*p)));
+        // The same as that of the third picture, so it is there only once.
+        wait("the same sound twice", anna, &|p| p.iter().all(|(n, _)| *n < 3) && !p.is_empty());
+        assert_eq!(anna.sounds().iter().map(|s| s.number).collect::<Vec<_>>(), [1, 2]);
+        // One for all of them, like before.
+        settings.audio = only("firefox");
+        share.set_settings(settings);
+        wait("a common sound", anna, &|p| matches!(p, [(0, p)] if loud(*p)));
+        assert!(anna.sounds().is_empty() && share.status().audio_error.is_none());
+        watches.iter().for_each(|w| w.stop());
+        host.set_share(None);
+        share.wait_for_end();
+    }
+
     /// Run by ci/remote-linux.sh, which checks what has arrived.
     #[cfg(target_os = "linux")]
     #[test]
@@ -1609,7 +1789,7 @@ mod tests {
         let rt = crate::runtime();
         let (host, viewer) = (Node::for_test(&rt, "host"), Node::for_test(&rt, "viewer"));
         let audio = AudioSelection { mode: Mode::Off, ..Default::default() };
-        let settings = Settings { fps: 30, bitrate: 3_000_000, limit: Limit::NONE, audio };
+        let settings = Settings { fps: 30, bitrate: 3_000_000, limit: Limit::NONE, audio, sounds: vec![] };
         let cfg = ShareConfig { sources: vec![SourceId::TestPattern(360)], settings, remember: None };
         let share = Share::start(rt.handle(), cfg, || {});
         host.set_share(Some(share.clone()));

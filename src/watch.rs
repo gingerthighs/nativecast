@@ -14,7 +14,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use iroh::endpoint::{ConnectOptions, Connection, ConnectionError, RecvStream, VarInt};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
@@ -109,14 +109,45 @@ impl Picture {
     }
 }
 
+/// One of the sounds that the host transmits separately.
+pub struct Sound {
+    pub number: u8,
+    pub name: String,
+    /// Contains all the others. While this one is on, they are not needed.
+    pub whole: bool,
+    on: AtomicBool,
+    volume: AtomicU32,
+}
+
+impl Sound {
+    fn new(number: u8, whole: bool, name: String) -> Self {
+        Self { number, name, whole, on: AtomicBool::new(true), volume: AtomicU32::new(1f32.to_bits()) }
+    }
+
+    pub fn volume(&self) -> f32 {
+        f32::from_bits(self.volume.load(Relaxed))
+    }
+
+    pub fn set_volume(&self, v: f32) {
+        self.volume.store(v.to_bits(), Relaxed);
+    }
+}
+
 pub struct Watch {
     pub code: ShareCode,
     status: Mutex<WatchStatus>,
     pub host_name: Mutex<String>,
     /// In the order of the host. Empty while there is no connection.
     pictures: Mutex<Vec<Arc<Picture>>>,
+    /// Empty if the host only has a single one.
+    sounds: Mutex<Vec<Arc<Sound>>>,
+    /// The host does not know yet what we want to hear.
+    tell_sounds: AtomicBool,
     stats: Mutex<WatchStats>,
     volume: AtomicU32,
+    /// The loudest sample of each sound that has arrived.
+    #[cfg(test)]
+    pub peaks: Mutex<HashMap<u8, f32>>,
     /// The largest useful size of a picture.
     limit: Mutex<Limit>,
     /// There is something to ask the host for.
@@ -150,8 +181,12 @@ impl Watch {
             status: Mutex::new(WatchStatus::Connecting),
             host_name: Default::default(),
             pictures: Default::default(),
+            sounds: Default::default(),
+            tell_sounds: Default::default(),
             stats: Default::default(),
             volume: AtomicU32::new(1f32.to_bits()),
+            #[cfg(test)]
+            peaks: Default::default(),
             limit: Default::default(),
             asked: Notify::new(),
             closed: AtomicBool::new(false),
@@ -195,6 +230,9 @@ impl Watch {
         }
         let keys = pictures.iter().filter(|p| p.want_key.swap(false, Relaxed));
         wishes.extend(keys.map(|p| Wish::Keyframe(p.number)));
+        if self.tell_sounds.swap(false, Relaxed) {
+            wishes.push(Wish::Sounds(self.wanted_sounds()));
+        }
         wishes
     }
 
@@ -238,6 +276,61 @@ impl Watch {
 
     pub fn set_volume(&self, v: f32) {
         self.volume.store(v.to_bits(), Relaxed);
+    }
+
+    /// Follows the list of the host. What was chosen before stays.
+    pub fn update_sounds(&self, list: Vec<(u8, bool, String)>) {
+        let mut sounds = self.sounds.lock().unwrap();
+        let old = std::mem::take(&mut *sounds);
+        sounds.extend(list.into_iter().map(|(number, whole, name)| {
+            let new = Sound::new(number, whole, name);
+            if let Some(known) = old.iter().find(|s| (s.number, s.whole) == (number, whole)) {
+                new.on.store(known.on.load(Relaxed), Relaxed);
+                new.set_volume(known.volume());
+            }
+            Arc::new(new)
+        }));
+        drop(sounds);
+        self.tell_sounds.store(true, Relaxed);
+        self.asked.notify_one();
+        (self.repaint)();
+    }
+
+    pub fn sounds(&self) -> Vec<Arc<Sound>> {
+        self.sounds.lock().unwrap().clone()
+    }
+
+    /// Whether this one can be heard: the first one with everything that is on, or
+    /// else whatever is on.
+    pub fn hears(&self, sound: &Sound) -> bool {
+        let sounds = self.sounds.lock().unwrap();
+        let whole = sounds.iter().find(|s| s.whole && s.on.load(Relaxed));
+        whole.map_or(sound.on.load(Relaxed), |w| w.number == sound.number)
+    }
+
+    /// Switches one on or off. A sound that is already part of another one takes its
+    /// place.
+    pub fn set_heard(&self, sound: &Sound, on: bool) {
+        if on {
+            self.sounds().iter().filter(|s| s.whole).for_each(|s| s.on.store(false, Relaxed));
+        }
+        sound.on.store(on, Relaxed);
+        self.tell_sounds.store(true, Relaxed);
+        self.asked.notify_one();
+    }
+
+    /// For the host. 0 is none of them.
+    fn wanted_sounds(&self) -> Vec<u8> {
+        let sounds = self.sounds();
+        let wanted: Vec<_> = sounds.iter().filter(|s| self.hears(s)).map(|s| s.number).collect();
+        if wanted.is_empty() && !sounds.is_empty() { vec![0] } else { wanted }
+    }
+
+    /// How loud a sound is played. The number is 0 for a single one with everything.
+    fn volume_of(&self, number: u8) -> f32 {
+        let sound = self.sounds().into_iter().find(|s| s.number == number);
+        // The host may not know for a moment that it is not wanted any more.
+        self.volume() * sound.map_or(1.0, |s| if self.hears(&s) { s.volume() } else { 0.0 })
     }
 
     fn set_status(&self, s: WatchStatus) {
@@ -402,6 +495,9 @@ async fn play(watch: &Arc<Watch>, node: &Node, conn: &Connection, token: &Token)
             if kind == proto::PICTURES {
                 feeds.update(proto::parse_pictures(&content));
             }
+            if kind == proto::SOUNDS {
+                watch.update_sounds(proto::parse_sounds(&content));
+            }
             if kind == proto::OWN_RELAY
                 && let (Some(relay), Some(offer)) = (OwnRelay::parse(&content), offer.take())
             {
@@ -560,10 +656,10 @@ impl Feeds {
 
 async fn read_video(mut stream: RecvStream, number: u8, feeds: &Feeds) -> Result<()> {
     let Some(feed) = feeds.get(number).await else { return Ok(()) };
-    while let Some((pts_us, key, data)) = proto::read_media(&mut stream, proto::STREAM_VIDEO).await? {
+    while let Some((pts_us, mark, data)) = proto::read_media(&mut stream, proto::STREAM_VIDEO).await? {
         feeds.clock.on_arrival(pts_us, now_us());
         feeds.watch.bytes.fetch_add(data.len() as u64, Relaxed);
-        if feed.packets.send(VideoPacket { pts_us, key, data }).is_err() {
+        if feed.packets.send(VideoPacket { pts_us, key: mark != 0, data }).is_err() {
             break;
         }
     }
@@ -576,11 +672,11 @@ async fn read_audio(
     clock: Arc<PlayClock>,
     tx: mpsc::Sender<AudioPacket>,
 ) -> Result<()> {
-    while let Some((pts_us, _, data)) = proto::read_media(&mut stream, proto::STREAM_AUDIO).await? {
+    while let Some((pts_us, sound, data)) = proto::read_media(&mut stream, proto::STREAM_AUDIO).await? {
         clock.on_arrival(pts_us, now_us());
         watch.bytes.fetch_add(data.len() as u64, Relaxed);
         watch.audio_packets.fetch_add(1, Relaxed);
-        if tx.send(AudioPacket { pts_us, data }).is_err() {
+        if tx.send(AudioPacket { sound, pts_us, data }).is_err() {
             break;
         }
     }
@@ -660,21 +756,58 @@ fn present_loop(rx: mpsc::Receiver<Frame>, watch: &Watch, picture: &Picture, clo
     }
 }
 
+/// Plays one of the sounds.
+struct Player {
+    decoder: opus::Decoder,
+    ring: Arc<Mutex<AudioRing>>,
+    broken: Arc<AtomicBool>,
+    output: Option<(cpal::Stream, Playing)>,
+    retry_at: u64,
+    /// When the last packet arrived.
+    used: u64,
+}
+
+/// Longer than anything that waits to be played.
+const UNUSED_US: u64 = 3_000_000;
+
+impl Player {
+    fn new(now: u64) -> Result<Self> {
+        Ok(Self {
+            decoder: opus::Decoder::new(48_000, opus::Channels::Stereo)?,
+            ring: Default::default(),
+            broken: Arc::new(AtomicBool::new(true)),
+            output: None,
+            retry_at: 0,
+            used: now,
+        })
+    }
+}
+
 fn audio_loop(rx: mpsc::Receiver<AudioPacket>, watch: &Arc<Watch>, clock: &Arc<PlayClock>) {
-    let Ok(mut decoder) = opus::Decoder::new(48_000, opus::Channels::Stereo) else { return };
-    let ring = Arc::new(Mutex::new(AudioRing::default()));
-    let broken = Arc::new(AtomicBool::new(true));
-    let mut output: Option<(cpal::Stream, Playing)> = None;
-    let mut retry_at = 0;
     let mut pcm = vec![0f32; 5760 * 2];
+    let mut players: HashMap<u8, Player> = HashMap::new();
 
     for packet in rx {
-        if broken.load(Relaxed) && now_us() >= retry_at {
+        // Older hosts number the only one as well.
+        let number = if watch.sounds.lock().unwrap().is_empty() { 0 } else { packet.sound };
+        let now = now_us();
+        // Sounds that are not transmitted any more.
+        players.retain(|n, p| *n == number || now < p.used + UNUSED_US);
+        let player = match players.entry(number) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let Ok(player) = Player::new(now) else { return };
+                e.insert(player)
+            }
+        };
+        player.used = now;
+        let Player { decoder, ring, broken, output, retry_at, .. } = player;
+        if broken.load(Relaxed) && now_us() >= *retry_at {
             drop(output.take());
-            retry_at = now_us() + 1_000_000;
+            *retry_at = now_us() + 1_000_000;
             broken.store(false, Relaxed);
-            match open_output(&ring, watch, clock, &broken) {
-                Ok(s) => output = Some((s, Playing::new())),
+            match open_output(number, ring, watch, clock, broken) {
+                Ok(s) => *output = Some((s, Playing::new())),
                 Err(e) => {
                     eprintln!("Audioausgabe: {e:#}");
                     broken.store(true, Relaxed);
@@ -684,6 +817,13 @@ fn audio_loop(rx: mpsc::Receiver<AudioPacket>, watch: &Arc<Watch>, clock: &Arc<P
         if let Ok(n) = decoder.decode_float(&packet.data, &mut pcm, false) {
             let peak = pcm[..n * 2].iter().fold(f32::from_bits(watch.peak.load(Relaxed)), |m, s| m.max(s.abs()));
             watch.peak.store(peak.to_bits(), Relaxed);
+            #[cfg(test)]
+            {
+                let loudest = pcm[..n * 2].iter().fold(0f32, |m, s| m.max(s.abs()));
+                let mut peaks = watch.peaks.lock().unwrap();
+                let peak = peaks.entry(number).or_default();
+                *peak = peak.max(loudest);
+            }
             ring.lock().unwrap().push(packet.pts_us, &pcm[..n * 2]);
         }
     }
@@ -716,6 +856,7 @@ pub fn is_playing() -> bool {
 }
 
 fn open_output(
+    number: u8,
     ring: &Arc<Mutex<AudioRing>>,
     watch: &Arc<Watch>,
     clock: &Arc<PlayClock>,
@@ -731,7 +872,7 @@ fn open_output(
             let t = info.timestamp();
             let latency = t.playback.duration_since(t.callback);
             let local = now_us() + latency.as_micros() as u64;
-            ring.lock().unwrap().fill(out, channels, rate, local, &clock, watch.volume());
+            ring.lock().unwrap().fill(out, channels, rate, local, &clock, watch.volume_of(number));
         },
         move |e| {
             eprintln!("Audioausgabe: {e}");

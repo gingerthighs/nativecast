@@ -6,6 +6,7 @@ and requests of a client that leaves the bus, so this one does the same.
 The picker answers after a moment, unless MOCK_PORTAL_HOLD names an existing file.
 A valid restore token skips the picker and is replaced by a new one.
 MOCK_PORTAL_NODES are the PipeWire nodes of the windows, separated by commas.
+Also answers like KWin, which knows the processes of these windows.
 """
 import os
 import socket
@@ -44,6 +45,12 @@ XML = """<node>
 </interface>
 <interface name="org.freedesktop.portal.Session"><method name="Close"/><signal name="Closed"><arg type="a{sv}"/></signal></interface>
 <interface name="org.freedesktop.portal.Request"><method name="Close"/><signal name="Response"><arg type="u"/><arg type="a{sv}"/></signal></interface>
+<interface name="org.kde.krunner1">
+ <method name="Match"><arg type="s" direction="in"/><arg type="a(sssida{sv})" direction="out"/></method>
+</interface>
+<interface name="org.kde.KWin">
+ <method name="getWindowInfo"><arg type="s" direction="in"/><arg type="a{sv}" direction="out"/></method>
+</interface>
 </node>"""
 INFO = {i.name.rsplit(".", 1)[1]: i for i in Gio.DBusNodeInfo.new_for_xml(XML).interfaces}
 
@@ -154,6 +161,20 @@ def on_owner_changed(_conn, _sender, _path, _interface, _signal, args):
             close_session(path)
 
 
+# By id: desktop file, class, process.
+WINDOWS = {"{a1}": ("test.first", "first", 1001), "{b2}": ("", "test.second", 1002)}
+
+
+def on_kwin(_conn, _sender, _path, _interface, method, args, invocation):
+    if method == "Match":
+        # Each window appears once for every action.
+        found = [(f"{action}_{id}", id, "", 100, 1.0, {}) for id in WINDOWS for action in (0, 1)]
+        return invocation.return_value(GLib.Variant("(a(sssida{sv}))", (found,)))
+    file, name, process = WINDOWS[args.unpack()[0]]
+    info = {"desktopFile": GLib.Variant("s", file), "resourceClass": GLib.Variant("s", name), "pid": GLib.Variant("i", process)}
+    invocation.return_value(GLib.Variant("(a{sv})", (info,)))
+
+
 conn = Gio.bus_get_sync(Gio.BusType.SESSION)
 for name in ("ScreenCast", "RemoteDesktop", "Inhibit"):
     conn.register_object(PATH, INFO[name], on_call, on_property, None)
@@ -161,5 +182,8 @@ conn.signal_subscribe(
     "org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged", None, None, Gio.DBusSignalFlags.NONE, on_owner_changed
 )
 Gio.bus_own_name_on_connection(conn, "org.freedesktop.portal.Desktop", Gio.BusNameOwnerFlags.NONE, None, None)
+conn.register_object("/WindowsRunner", INFO["krunner1"], on_kwin, None, None)
+conn.register_object("/KWin", INFO["KWin"], on_kwin, None, None)
+Gio.bus_own_name_on_connection(conn, "org.kde.KWin", Gio.BusNameOwnerFlags.NONE, None, None)
 log("ready")
 GLib.MainLoop().run()

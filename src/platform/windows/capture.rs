@@ -3,6 +3,7 @@
 
 use super::{create_device, encode::Encoder, init_thread};
 use crate::{
+    audio_select::{PictureSound, Program},
     clock::now_us,
     platform::{Limit, Source, SourceId, VideoConfig, VideoCtl, VideoSink},
 };
@@ -36,7 +37,7 @@ use windows::{
         },
         UI::WindowsAndMessaging::*,
     },
-    core::{BOOL, Interface, factory},
+    core::{BOOL, Interface, factory, w},
 };
 
 /// Resend an unchanged picture this often so late quality passes and new
@@ -55,6 +56,14 @@ impl Capture {
 
     pub fn target(&self) -> super::Target {
         self.0
+    }
+
+    pub fn sound(&self) -> PictureSound {
+        let SourceId::Window(h) = self.0 else { return PictureSound::System };
+        // Only the name, so that all windows of an application have the same sound.
+        let program = |name| Program { names: vec![name], ..Default::default() };
+        let name = process_of(HWND(h as _)).and_then(super::audio::process_name);
+        PictureSound::Program(name.map(program))
     }
 
     /// What viewers read.
@@ -90,6 +99,46 @@ fn title(window: HWND) -> String {
     String::from_utf16_lossy(&title[..n])
 }
 
+fn owner(window: HWND) -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    pid
+}
+
+/// The process of the application in a window. Those from the store are inside of
+/// one that belongs to Windows, and only as long as it is not minimized.
+fn process_of(window: HWND) -> Option<u32> {
+    let mut class = [0u16; 64];
+    let n = unsafe { GetClassNameW(window, &mut class) } as usize;
+    if String::from_utf16_lossy(&class[..n]) != "ApplicationFrameWindow" {
+        return Some(owner(window));
+    }
+    unsafe { FindWindowExW(Some(window), None, w!("Windows.UI.Core.CoreWindow"), None) }.ok().map(owner)
+}
+
+/// Its title if it is a window of another application, maybe on another desktop.
+fn application_title(window: HWND) -> Option<String> {
+    // Asking one of our own would wait for its thread.
+    if owner(window) == std::process::id() || !unsafe { IsWindowVisible(window) }.as_bool() {
+        return None;
+    }
+    let tool = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32 & WS_EX_TOOLWINDOW.0 != 0;
+    let title = title(window);
+    (!tool && !title.trim().is_empty() && title != "Program Manager").then_some(title)
+}
+
+/// Processes of all applications that have a window.
+pub fn processes_with_windows() -> Vec<u32> {
+    unsafe extern "system" fn on_window(window: HWND, out: LPARAM) -> BOOL {
+        let pids = unsafe { &mut *(out.0 as *mut Vec<u32>) };
+        pids.extend(application_title(window).and_then(|_| process_of(window)));
+        true.into()
+    }
+    let mut pids = Vec::new();
+    let _ = unsafe { EnumWindows(Some(on_window), LPARAM(&mut pids as *mut Vec<u32> as isize)) };
+    pids
+}
+
 pub fn list_sources() -> Vec<Source> {
     let mut sources = Vec::new();
     unsafe {
@@ -121,20 +170,14 @@ unsafe extern "system" fn on_monitor(monitor: HMONITOR, _: HDC, _: *mut RECT, ou
 
 unsafe extern "system" fn on_window(hwnd: HWND, out: LPARAM) -> BOOL {
     let sources = unsafe { &mut *(out.0 as *mut Vec<Source>) };
-    unsafe {
-        let mut pid = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        let mut cloaked = 0u32;
-        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4);
-        let tool = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0;
-        if IsWindowVisible(hwnd).as_bool() && cloaked == 0 && !tool && pid != std::process::id() {
-            let title = title(hwnd);
-            if !title.trim().is_empty() && title != "Program Manager" {
-                let app = super::audio::process_name(pid).unwrap_or_default();
-                let key = format!("window:{app}\t{}", title.replace(['\t', '\n', '\r'], " ").trim());
-                sources.push(Source { id: SourceId::Window(hwnd.0 as isize), label: title, key });
-            }
-        }
+    let mut cloaked = 0u32;
+    let _ = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4) };
+    if cloaked == 0
+        && let Some(title) = application_title(hwnd)
+    {
+        let app = super::audio::process_name(owner(hwnd)).unwrap_or_default();
+        let key = format!("window:{app}\t{}", title.replace(['\t', '\n', '\r'], " ").trim());
+        sources.push(Source { id: SourceId::Window(hwnd.0 as isize), label: title, key });
     }
     true.into()
 }

@@ -394,14 +394,14 @@ impl Peer {
                 r = self.step(due) => r?,
                 p = audio.recv(), if audio_out.is_empty() => {
                     let p = p.context("Stream beendet")?;
-                    audio_out.set(p.pts_us, true, p.data);
+                    audio_out.set(p.pts_us, p.sound, p.data);
                 }
                 (i, packet) = next => {
                     let (packet, new_epoch) = packet.context("Stream beendet")?;
                     let p = &mut pictures[i];
                     p.discarding &= !new_epoch;
                     if !p.discarding {
-                        p.out.set(packet.pts_us, packet.key, packet.data);
+                        p.out.set(packet.pts_us, packet.key as u8, packet.data);
                     }
                 }
                 // Also right after joining.
@@ -409,6 +409,7 @@ impl Peer {
                     let lanes = viewer.lanes();
                     if viewer.numbered {
                         write_message(send, proto::PICTURES, viewer.pictures_text().as_bytes()).await?;
+                        write_message(send, proto::SOUNDS, viewer.sounds_text().as_bytes()).await?;
                     }
                     pictures.retain(|p| lanes.iter().any(|l| Arc::ptr_eq(l, &p.lane)));
                     for lane in lanes {
@@ -464,8 +465,8 @@ impl Outgoing {
         *self = Self::new(self.picture);
     }
 
-    fn set(&mut self, pts_us: u64, key: bool, data: bytes::Bytes) {
-        self.head = Some(proto::media_header(pts_us, key, data.len()));
+    fn set(&mut self, pts_us: u64, mark: u8, data: bytes::Bytes) {
+        self.head = Some(proto::media_header(pts_us, mark, data.len()));
         self.data = data;
     }
 

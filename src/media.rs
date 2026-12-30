@@ -14,6 +14,8 @@ pub struct VideoPacket {
 /// One Opus packet (20 ms, 48 kHz stereo).
 #[derive(Clone)]
 pub struct AudioPacket {
+    /// Which of the host's sounds it is, see `proto::SOUNDS`.
+    pub sound: u8,
     pub pts_us: u64,
     pub data: Bytes,
 }

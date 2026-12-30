@@ -6,6 +6,7 @@
 
 use super::{Target, has_elements, names, pipeline_error, set_property};
 use crate::{
+    audio_select::{PictureSound, Program},
     media::VideoPacket,
     platform::{Limit, Source, SourceId, VideoConfig, VideoCtl, VideoSink},
 };
@@ -38,6 +39,7 @@ pub enum Capture {
         node: u32,
         target: Target,
         name: Option<String>,
+        sound: PictureSound,
         restore_token: Option<String>,
     },
     TestPattern(u32),
@@ -56,6 +58,13 @@ impl Capture {
         match self {
             Self::Portal { target, .. } => *target,
             Self::TestPattern(_) => Target { position: Some((0, 0)), window: false },
+        }
+    }
+
+    pub fn sound(&self) -> PictureSound {
+        match self {
+            Self::Portal { sound, .. } => sound.clone(),
+            Self::TestPattern(_) => PictureSound::System,
         }
     }
 
@@ -150,18 +159,23 @@ pub async fn open_source(id: SourceId, remember: Option<&str>) -> Result<Vec<Cap
         .map_err(|_| anyhow!("Auswahl abgebrochen"))?;
     ensure!(!streams.streams().is_empty(), "Keine Quelle ausgewählt");
     let names = timed("names", names_of(streams.streams())).await;
-    let capture = |(stream, name): (&Stream, Option<String>)| Capture::Portal {
+    let capture = |(stream, (name, program)): (&Stream, (Option<String>, Option<Program>))| Capture::Portal {
         portal: portal.clone(),
         node: stream.pipe_wire_node_id(),
         target: Target { position: stream.position(), window: stream.source_type() == Some(SourceType::WINDOW) },
         name,
+        // Never more than somebody meant to share.
+        sound: match stream.source_type() {
+            Some(SourceType::MONITOR) => PictureSound::System,
+            _ => PictureSound::Program(program),
+        },
         restore_token: streams.restore_token().map(str::to_owned),
     };
     Ok(streams.streams().iter().zip(names).map(capture).collect())
 }
 
 /// Sharing works without them, so nothing here may stop it.
-async fn names_of(streams: &[Stream]) -> Vec<Option<String>> {
+async fn names_of(streams: &[Stream]) -> Vec<(Option<String>, Option<Program>)> {
     let hint = |stream: &Stream| names::Hint {
         node: stream.pipe_wire_node_id(),
         window: stream.source_type().map(|t| t == SourceType::WINDOW),
@@ -172,7 +186,7 @@ async fn names_of(streams: &[Stream]) -> Vec<Option<String>> {
     let find = tokio::task::spawn_blocking(move || names::find(&hints));
     match timeout(Duration::from_secs(1), find).await {
         Ok(Ok(names)) => names,
-        _ => vec![None; streams.len()],
+        _ => vec![(None, None); streams.len()],
     }
 }
 
@@ -551,6 +565,15 @@ mod tests {
         let captures = rt.block_on(open_source(SourceId::Portal, None)).unwrap();
         let names: Vec<_> = captures.iter().map(Capture::name).collect();
         assert_eq!(names, ["test.first", "test.second"].map(|n| Some(n.to_owned())));
+        // The mock knows two windows, one for each source, and which processes own them.
+        let program = |name: &str, processes, others| {
+            PictureSound::Program(Some(Program { names: vec![name.into()], processes, others }))
+        };
+        let sounds: Vec<_> = captures.iter().map(Capture::sound).collect();
+        assert_eq!(
+            sounds,
+            [program("test.first", vec![1001], vec![1002]), program("test.second", vec![1002], vec![1001])]
+        );
         let logs = [0, 1].map(|_| Arc::new(Log::default()));
         let ctls = [0, 1].map(|_| VideoCtl::default());
         std::thread::scope(|s| {

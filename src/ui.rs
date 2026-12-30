@@ -1,7 +1,7 @@
 //! The window: share controls, viewer list and video tiles.
 
 use crate::{
-    audio_select::{self, AudioSelection, CHAT, Mode},
+    audio_select::{self, AudioSelection, CHAT, Mode, PictureSound},
     config::Config,
     door::{self, Visitor},
     friends::{self, Friend, Friends},
@@ -17,7 +17,7 @@ use crate::{
     share::{FPS, HEIGHTS, MAX_PICTURES, MBIT, PictureStatus, Settings, Share, ShareConfig, check_height},
     short::{Invite, ShortCode},
     update::{self, State, Updater, Version},
-    watch::{Picture, Watch, WatchStatus},
+    watch::{Picture, Sound, Watch, WatchStatus},
     web,
 };
 use eframe::{
@@ -142,6 +142,8 @@ pub struct App {
     selected: Vec<SourceId>,
     audio_sources: Vec<String>,
     audio: AudioSelection,
+    /// Other choices for single pictures, by their names.
+    sounds: Vec<(String, AudioSelection)>,
     audio_input: String,
     profiles: Vec<Profile>,
     profile: Option<usize>,
@@ -325,6 +327,7 @@ impl App {
             selected: Vec::new(),
             audio_sources: Vec::new(),
             audio: AudioSelection::default(),
+            sounds: Vec::new(),
             audio_input: String::new(),
             profiles,
             profile: None,
@@ -439,7 +442,13 @@ impl App {
 
     fn settings(&self) -> Settings {
         let limit = Limit::from_height(self.height);
-        Settings { fps: self.fps, bitrate: self.mbit * 1_000_000, limit, audio: self.audio.clone() }
+        Settings {
+            fps: self.fps,
+            bitrate: self.mbit * 1_000_000,
+            limit,
+            audio: self.audio.clone(),
+            sounds: self.sounds.clone(),
+        }
     }
 
     fn watch_limit(&self) -> Limit {
@@ -1022,7 +1031,8 @@ impl App {
             self.renew = None;
             return;
         };
-        (self.audio, self.fps, self.mbit, self.height) = (p.audio, p.fps, p.mbit, p.height);
+        (self.audio, self.sounds) = (p.audio, p.sounds);
+        (self.fps, self.mbit, self.height) = (p.fps, p.mbit, p.height);
         if let Some(share) = self.share.as_ref().filter(|_| !cfg!(windows))
             && other_picture
             && let Some(token) = p.sources.first()
@@ -1053,7 +1063,15 @@ impl App {
             None if !cfg!(windows) || self.find_ids(&saved) == self.chosen_ids() => saved,
             None => self.chosen().iter().map(|s| s.key.clone()).collect(),
         };
-        Profile { name, sources, audio: self.audio.clone(), fps: self.fps, mbit: self.mbit, height: self.height }
+        Profile {
+            name,
+            sources,
+            audio: self.audio.clone(),
+            sounds: self.sounds.clone(),
+            fps: self.fps,
+            mbit: self.mbit,
+            height: self.height,
+        }
     }
 
     fn profile_changed(&self) -> bool {
@@ -1268,25 +1286,92 @@ impl App {
 
     fn audio_row(&mut self, ui: &mut egui::Ui, width: f32) {
         let text = self.audio.summary();
-        if stay_open_menu(ui, width, &text, |ui| self.audio_menu(ui)).clicked() {
+        let mut audio = std::mem::take(&mut self.audio);
+        if stay_open_menu(ui, width, &text, |ui| self.audio_menu(ui, &mut audio, false)).clicked() {
             self.audio_sources = platform::list_audio_sources();
+        }
+        self.audio = audio;
+    }
+
+    fn transmitted(&mut self, ui: &mut egui::Ui, pictures: &[PictureStatus]) {
+        for p in pictures {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(shorten(&p.name, 40)).strong());
+                match (&p.error, &p.format) {
+                    (Some(e), _) => ui.colored_label(BAD, e),
+                    (None, Some((w, h, _))) if p.watched => {
+                        ui.colored_label(GOOD, format!("live, {w}×{h}, {:.0} fps, {:.1} Mbit/s", p.fps, p.mbps))
+                    }
+                    _ if p.watched => ui.weak("startet…"),
+                    _ => ui.weak("sieht gerade niemand"),
+                };
+            });
+            // Otherwise it is the same for all of them.
+            if self.audio.mode == Mode::Auto {
+                // In a line of its own, because the one above has no space left for it.
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    self.picture_sound(ui, p);
+                });
+            }
+        }
+    }
+
+    /// The sound of one of the pictures that are shared, and a menu to change it.
+    fn picture_sound(&mut self, ui: &mut egui::Ui, picture: &PictureStatus) {
+        let Some(natural) = &picture.natural else { return };
+        let place = self.sounds.iter().position(|(name, _)| *name == picture.name);
+        let mut chosen = place.map(|i| self.sounds[i].1.clone()).unwrap_or_default();
+        let automatic = chosen.mode == Mode::Auto;
+        let text = match natural {
+            _ if !automatic => chosen.summary(),
+            PictureSound::System => "Ganzes System".into(),
+            PictureSound::Program(Some(p)) if p.is_chat() => "Kein Ton (Discord)".into(),
+            PictureSound::Program(Some(_)) => "Ton des Programms".into(),
+            PictureSound::Program(None) => "Kein Ton: Programm wählen".into(),
+        };
+        let before = chosen.clone();
+        ui.push_id(picture.number, |ui| {
+            if stay_open_menu(ui, 220.0, &text, |ui| self.audio_menu(ui, &mut chosen, true)).clicked() {
+                self.audio_sources = platform::list_audio_sources();
+            }
+        });
+        if chosen != before {
+            self.sounds.retain(|(name, _)| *name != picture.name);
+            if chosen.mode != Mode::Auto {
+                self.sounds.push((picture.name.clone(), chosen));
+                let extra = self.sounds.len().saturating_sub(profile::MAX_SOUNDS);
+                self.sounds.drain(..extra);
+            }
         }
     }
 
     /// What is transmitted, and one list of sources that fits to it.
-    fn audio_menu(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            for (mode, name) in [(Mode::System, "Ganzes System"), (Mode::Only, "Nur Auswahl"), (Mode::Off, "Kein Ton")]
-            {
-                ui.selectable_value(&mut self.audio.mode, mode, name);
+    /// `single` is for one of several pictures.
+    fn audio_menu(&mut self, ui: &mut egui::Ui, audio: &mut AudioSelection, single: bool) {
+        ui.horizontal_wrapped(|ui| {
+            for (mode, name) in [
+                (Mode::Auto, "Automatisch"),
+                (Mode::System, "Ganzes System"),
+                (Mode::Only, "Nur Auswahl"),
+                (Mode::Off, "Kein Ton"),
+            ] {
+                ui.selectable_value(&mut audio.mode, mode, name);
             }
         });
-        let hint = match self.audio.mode {
+        let hint = match audio.mode {
+            Mode::Auto if single => {
+                ui.weak("Ein Fenster überträgt den Ton seines Programms, ein Monitor das ganze System.");
+                return;
+            }
+            Mode::Auto => {
+                "Fenster übertragen den Ton ihres Programms, Monitore das ganze System, außer was hier angehakt ist:"
+            }
             Mode::System => "Alles wird übertragen, außer was hier angehakt ist:",
             Mode::Only => "Nur was hier angehakt ist, wird übertragen:",
             Mode::Off => return,
         };
-        ui.checkbox(&mut self.audio.own, "Auch nativecast selbst übertragen").on_hover_text(
+        ui.checkbox(&mut audio.own, "Auch nativecast selbst übertragen").on_hover_text(
             "Der Ton der Streams, die du gerade anschaust. Wem du zuschaust, der hört sich dann selbst.",
         );
         ui.separator();
@@ -1294,7 +1379,7 @@ impl App {
 
         // Chosen entries stay visible when they are not running.
         let mut entries = self.audio_sources.clone();
-        let missing = self.audio.list().iter().filter(|e| !audio_select::contains(&self.audio_sources, e));
+        let missing = audio.list().iter().filter(|e| !audio_select::contains(&self.audio_sources, e));
         entries.extend(missing.cloned());
         if !audio_select::contains(&entries, CHAT) {
             entries.push(CHAT.into());
@@ -1312,7 +1397,7 @@ impl App {
                 ui.add_space(4.0);
                 ui.label(RichText::new(title).strong());
                 for entry in list {
-                    let mut on = audio_select::contains(self.audio.list(), &entry);
+                    let mut on = audio_select::contains(audio.list(), &entry);
                     let mut text = RichText::new(shorten(audio_select::label(&entry), 40));
                     let running = audio_select::contains(&self.audio_sources, &entry);
                     if !running {
@@ -1323,7 +1408,7 @@ impl App {
                         response = response.on_hover_text("Spielt gerade keinen Ton");
                     }
                     if response.changed() {
-                        self.audio.set(&entry, on);
+                        audio.set(&entry, on);
                     }
                 }
             }
@@ -1336,13 +1421,13 @@ impl App {
                 .desired_width(ui.available_width() - 180.0);
             let entered = ui.add(edit).lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             if ui.button("Dazu").clicked() || entered {
-                self.audio.set(&std::mem::take(&mut self.audio_input), true);
+                audio.set(&std::mem::take(&mut self.audio_input), true);
             }
             if ui.button("Neu laden").clicked() {
                 self.audio_sources = platform::list_audio_sources();
             }
         });
-        if self.audio.mode == Mode::Only && self.audio.include.iter().any(|e| audio_select::is_device(e)) {
+        if audio.mode == Mode::Only && audio.include.iter().any(|e| audio_select::is_device(e)) {
             ui.colored_label(WARN, "Kanäle und Geräte enthalten alles, was dort läuft, auch Discord oder nativecast. Mischungen wie „OpenXLR Stream“ enthalten schon andere Kanäle. Beides gewählt klingt doppelt.");
         }
     }
@@ -1495,19 +1580,7 @@ impl App {
         });
         self.nobody_hint(ui);
         ui.label("Du überträgst:");
-        for p in &status.pictures {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(shorten(&p.name, 40)).strong());
-                match (&p.error, &p.format) {
-                    (Some(e), _) => ui.colored_label(BAD, e),
-                    (None, Some((w, h, _))) if p.watched => {
-                        ui.colored_label(GOOD, format!("live, {w}×{h}, {:.0} fps, {:.1} Mbit/s", p.fps, p.mbps))
-                    }
-                    _ if p.watched => ui.weak("startet…"),
-                    _ => ui.weak("sieht gerade niemand"),
-                };
-            });
-        }
+        self.transmitted(ui, &status.pictures);
         if self.preview && self.share.is_some() {
             self.previews(ui, share, &status.pictures);
         }
@@ -1784,15 +1857,25 @@ impl App {
         }
         let mut volume = watch.volume() * 100.0;
         let pictures = watch.pictures();
-        let several = pictures.len() > 1;
+        let sounds = watch.sounds();
         // The bar begins below the first picture, and this would seem to belong to it.
-        bar_ui.label(if several { "Ton aller Bilder" } else { "Ton" });
+        if sounds.is_empty() {
+            bar_ui.label(if pictures.len() > 1 { "Ton aller Bilder" } else { "Ton" });
+        } else {
+            let heard: Vec<_> = sounds.iter().filter(|s| watch.hears(s)).collect();
+            let text = match &heard[..] {
+                [] => "Ton: stumm".into(),
+                [only] => format!("Ton: {}", shorten(&only.name, 20)),
+                several => format!("Ton: {} Bilder", several.len()),
+            };
+            stay_open_menu(&mut bar_ui, 170.0, &text, |ui| sound_menu(ui, &watch, &sounds));
+        }
         bar_ui.spacing_mut().slider_width = 90.0;
         let slider = bar_ui.add(egui::Slider::new(&mut volume, 0.0..=150.0).show_value(false));
         if slider.changed() {
             watch.set_volume(volume / 100.0);
         }
-        if several {
+        if pictures.len() > 1 && sounds.is_empty() {
             slider.on_hover_text("Der Host überträgt nur einen Ton, für alle seine Bilder zusammen.");
         }
         if pictures.len() > 1 {
@@ -2163,6 +2246,31 @@ fn paint_notice(ui: &egui::Ui, rect: Rect, text: &str) {
     ui.painter().galley(place.min, galley, Color32::WHITE);
 }
 
+/// Which sounds of a host are heard, and how loud. Whatever has all of them takes the
+/// place of the others.
+fn sound_menu(ui: &mut egui::Ui, watch: &Watch, sounds: &[Arc<Sound>]) {
+    let whole = sounds.iter().any(|s| s.whole && watch.hears(s));
+    for sound in sounds {
+        ui.horizontal(|ui| {
+            let hears = watch.hears(sound);
+            let mut on = hears;
+            let response = ui.checkbox(&mut on, shorten(&sound.name, 30));
+            if whole && !hears {
+                response.clone().on_hover_text("Ist im Ton des Monitors schon enthalten. Ein Klick schaltet um.");
+            }
+            if response.changed() {
+                watch.set_heard(sound, on);
+            }
+            if hears {
+                let mut volume = sound.volume() * 100.0;
+                if ui.add(egui::Slider::new(&mut volume, 0.0..=150.0).show_value(false)).changed() {
+                    sound.set_volume(volume / 100.0);
+                }
+            }
+        });
+    }
+}
+
 /// Looks like a combo box, but stays open until there is a click somewhere else.
 /// Returns the button.
 fn stay_open_menu(ui: &mut egui::Ui, width: f32, text: &str, content: impl FnOnce(&mut egui::Ui)) -> egui::Response {
@@ -2452,6 +2560,31 @@ mod tests {
         watch.pretend(2, 200, 100);
         h.frame(vec![]);
         assert!(h.shows("Ton aller Bilder") && !h.shows("Ton"));
+    }
+
+    #[test]
+    fn viewers_choose_between_the_sounds() {
+        let mut h = Harness::new(1);
+        let watch = h.app.tiles[0].watch.clone();
+        watch.pretend(1, 200, 100);
+        watch.pretend(2, 200, 100);
+        let list = [(1, true, "Bildschirm"), (2, false, "Spiel"), (3, false, "Film")];
+        watch.update_sounds(list.map(|(n, whole, name)| (n, whole, name.to_owned())).to_vec());
+        let hears = || watch.sounds().iter().filter(|s| watch.hears(s)).map(|s| s.number).collect::<Vec<_>>();
+        h.frame(vec![Event::PointerMoved(pos2(750.0, 200.0))]);
+        assert!(h.shows("Ton: Bildschirm") && hears() == [1]);
+        h.click_text("Ton: Bildschirm");
+        h.click_text("Bildschirm");
+        assert_eq!(hears(), [2, 3], "without the monitor its applications are heard");
+        h.click_text("Spiel");
+        assert_eq!(hears(), [3]);
+        // A new list keeps what was chosen.
+        watch.update_sounds(vec![(1, true, "Bildschirm".into()), (2, false, "Spiel".into())]);
+        assert!(hears().is_empty());
+        // The menu shrinks over a few frames.
+        (0..5).for_each(|_| h.frame(vec![]));
+        h.click_text("Bildschirm");
+        assert_eq!(hears(), [1]);
     }
 
     #[test]
@@ -2858,7 +2991,7 @@ mod tests {
         let mut h = Harness::new(0);
         h.app.audio_sources = ["firefox", "mpv", "device:OpenXLR Music"].map(String::from).into();
         h.frame(vec![]);
-        h.click_text("Ganzes System ohne Discord");
+        h.click_text("Automatisch, ohne Discord");
         // Opening the menu asks the real system.
         h.app.audio_sources = ["firefox", "mpv", "device:OpenXLR Music"].map(String::from).into();
         // It may have found nothing. The menu then grows over a few frames.
@@ -2934,7 +3067,7 @@ mod tests {
 
         // A menu stays open when a line above it goes away.
         let nobody = |h: &Harness| h.texts.iter().any(|(t, _)| t.starts_with("Noch darf niemand zuschauen."));
-        h.click_text("Ganzes System ohne Discord");
+        h.click_text("Automatisch, ohne Discord");
         assert!(nobody(&h) && h.shows("Nur Auswahl"));
         h.app.friends.set(vec![Friend::new("Anna".into())]);
         (0..3).for_each(|_| h.frame(vec![]));
@@ -2951,6 +3084,33 @@ mod tests {
 
         h.click_text("Stream beenden");
         assert!(share.is_closed() && h.app.share.is_none());
+    }
+
+    #[test]
+    fn transmitted_pictures_do_not_widen_the_window() {
+        let mut h = Harness::new(0);
+        let picture = |number| PictureStatus {
+            number,
+            name: "Ein Fenster mit einem ziemlich langen Titel".into(),
+            watched: number > 1,
+            natural: Some(PictureSound::System),
+            format: Some((3840, 2160, "H.264".into())),
+            fps: 144.0,
+            mbps: 100.0,
+            ..Default::default()
+        };
+        let pictures = [1, 2].map(picture);
+        for width in [300.0, 400.0, 900.0] {
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)), ..Default::default() };
+            let mut used = 0.0;
+            let draw = |ui: &mut egui::Ui| {
+                ui.set_max_width(width);
+                h.app.transmitted(ui, &pictures);
+                used = ui.min_rect().width();
+            };
+            h.ctx.run_ui(input, draw).textures_delta.clear();
+            assert!(used > 200.0 && used <= width, "{used} of {width}");
+        }
     }
 
     #[test]

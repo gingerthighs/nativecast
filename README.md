@@ -15,7 +15,7 @@
 - **Mehrere Bildschirme gleichzeitig**: bis zu vier Monitore und Fenster, zum Beispiel das Spiel auf dem einen und die Serie auf dem anderen.
 - **Eigener Code für jeden Freund**: Du legst einzeln fest, wer zuschauen und steuern darf, und kannst jeden Code jederzeit erneuern.
 - **Sparsam**: Aufnahme und H.264-Encoding laufen auf der Grafikkarte, und nur solange jemand zuschaut oder die Vorschau offen ist. Beim Testen brauchte der Host für 1080p60 rund 12 % eines CPU-Kerns und 85 MB RAM (Windows, AMD-Grafikkarte).
-- **Ton nach Wahl**: alles außer Discord, nur bestimmte Programme oder alles außer bestimmten Programmen, unter Linux auch einzelne Kanäle virtueller Mischpulte.
+- **Ton nach Wahl**: für jedes Bild der passende Ton, alles außer Discord, nur bestimmte Programme oder alles außer bestimmten Programmen, unter Linux auch einzelne Kanäle virtueller Mischpulte.
 - **Profile**: Bild, Ton, Bildrate und Qualität unter einem eigenen Namen speichern.
 - **Beides gleichzeitig**: selbst streamen und einen oder mehrere Streams anschauen.
 - **Kurz übernehmen**: Zuschauer können um Maus und Tastatur bitten. Kopierter Text wandert dabei automatisch mit.
@@ -86,7 +86,7 @@ Zuschauer sehen die Bilder neben- oder untereinander, je nachdem, wie sie größ
 
 - Die Qualität gilt für jedes Bild. Zwei Bilder mit 15 Mbit/s brauchen also 30 Mbit/s Upload je Zuschauer.
 - Ein Bild, das gerade niemand ansieht, wird nicht übertragen und ohne Vorschau auch nicht encodiert.
-- Den Ton gibt es nur einmal, für alle Bilder zusammen.
+- Jedes Bild hat [seinen eigenen Ton](#ton-für-jedes-bild).
 - Zuschauer mit Version 0.3 oder älter sehen nur das erste Bild.
 
 ### Sehen, was übertragen wird
@@ -107,17 +107,31 @@ Bei mehreren Zuschauern bekommen alle dasselbe Bild: so groß, wie es der Zuscha
 
 ### Ton auswählen
 
-Ein Klick auf die Zeile **Ton** öffnet das Menü mit drei Möglichkeiten:
+Ein Klick auf die Zeile **Ton** öffnet das Menü mit vier Möglichkeiten:
 
+- **Automatisch**: für jedes Bild der passende Ton, siehe [unten](#ton-für-jedes-bild). Das ist voreingestellt. Was angehakt ist, fehlt im Ton der Monitore.
 - **Ganzes System**: alles außer dem, was angehakt ist. Voreingestellt ist Discord.
 - **Nur Auswahl**: nur, was angehakt ist.
 - **Kein Ton**
+
+Bei den letzten drei gibt es einen gemeinsamen Ton für alle Bilder. Profile aus älteren Versionen behalten ihre Einstellung.
 
 **Auch nativecast selbst übertragen** ist ausgeschaltet. Gemeint ist der Ton der Streams, die du gerade anschaust. Unter Linux ist er trotzdem dabei, wenn ein Kanal oder Ausgabegerät gewählt ist, auf dem er läuft.
 
 Die Liste zeigt Programme, die gerade Ton abspielen. Spiele unter Wine und Proton stehen dort mit ihrem eigenen Namen. Andere Programme lassen sich eintippen, mit dem Namen ihrer Programmdatei (unter Windows ohne `.exe`). „Discord“ steht für alle bekannten Discord-Programme.
 
 Unter Linux stehen darunter auch **Kanäle und Ausgabegeräte**, zum Beispiel die Kanäle von OpenXLR. Ein gewählter Kanal enthält alles, was dort läuft, auch Discord. Mischungen wie „OpenXLR Stream“ enthalten bereits andere Kanäle; wer zusätzlich deren Programme oder Kanäle wählt, überträgt sie doppelt. Beim ganzen System lässt ein angehakter Kanal die Programme aus, die direkt in ihn spielen.
+
+### Ton für jedes Bild
+
+Mit **Automatisch** überträgt ein Monitor das ganze System und ein Fenster nur den Ton seines Programms. Läuft der Stream, lässt sich das unter **Du überträgst** für jedes Bild ändern. Ein Profil merkt sich diese Auswahl nach dem Namen des Bildes.
+
+Zuschauer hören nichts doppelt: Solange der Ton eines Monitors an ist, sind die einzelnen Programme stumm, denn sie sind darin schon enthalten. Schaltet man den Monitor in der Leiste unten bei **Ton** stumm, gehen die Programme von selbst an, jedes mit eigener Lautstärke. Übertragen wird nur, was jemand hört.
+
+- Mehrere Monitore haben zusammen einen Ton, ebenso mehrere Fenster desselben Programms.
+- Ein Fenster von Discord bleibt stumm, bis du seinen Ton selbst auswählst.
+- Unter Linux verrät nur KDE, zu welchem Programm ein Fenster gehört. Anderswo bleibt es stumm, bis du das Programm auswählst.
+- Zuschauer mit Version 0.6 oder älter bekommen alles in einem Ton.
 
 ### Zuschauen im Browser
 

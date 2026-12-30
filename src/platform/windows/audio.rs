@@ -27,12 +27,14 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::CloseHandle,
+        Foundation::{CloseHandle, FILETIME},
         Media::Audio::{Endpoints::IAudioEndpointVolume, *},
         System::{
             Com::{BLOB, CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, StructuredStorage::*},
             Diagnostics::ToolHelp::*,
-            Threading::{CreateEventW, WaitForSingleObject},
+            Threading::{
+                CreateEventW, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
+            },
             Variant::VT_BLOB,
         },
     },
@@ -90,6 +92,33 @@ fn processes() -> Processes {
 
 pub fn process_name(pid: u32) -> Option<String> {
     Some(processes().remove(&pid)?.name)
+}
+
+/// When a process was started, in a unit that only serves to compare them.
+fn started(pid: u32) -> Option<u64> {
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let [mut start, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
+        let result = GetProcessTimes(process, &mut start, &mut end, &mut kernel, &mut user);
+        let _ = CloseHandle(process);
+        result.ok()?;
+        Some((start.dwHighDateTime as u64) << 32 | start.dwLowDateTime as u64)
+    }
+}
+
+/// Whoever started a process may be gone, and its number may belong to another one
+/// by now. Forgets such parents of these processes and of what they descend from.
+fn forget_wrong_parents(map: &mut Processes, pids: &[u32]) {
+    for &pid in pids {
+        let mut pid = pid;
+        for _ in 0..32 {
+            let Some(process) = map.get_mut(&pid) else { break };
+            if started(process.parent).zip(started(pid)).is_some_and(|(parent, child)| parent > child) {
+                process.parent = 0;
+            }
+            pid = process.parent;
+        }
+    }
 }
 
 /// Processes that own an audio session on any output device.
@@ -321,8 +350,13 @@ pub fn run_audio(selection: &AudioSelection, stop: &AtomicBool, sink: &mut dyn F
     init_thread()?;
     FULL_VOLUME.store(false, Relaxed);
     let current = || {
-        let sessions = sessions().unwrap_or_default();
-        plan(selection, &processes(), &sessions, std::process::id(), watch::is_playing())
+        let (sessions, mut map) = (sessions().unwrap_or_default(), processes());
+        let mut windows = Vec::new();
+        if !selection.programs.is_empty() {
+            forget_wrong_parents(&mut map, &sessions);
+            windows = super::capture::processes_with_windows();
+        }
+        plan(selection, &map, &sessions, &windows, std::process::id(), watch::is_playing())
     };
     while !stop.load(Relaxed) {
         match current()[..] {
@@ -594,7 +628,7 @@ mod tests {
         ];
         for (mode, entries, expected) in cases {
             let list: Vec<_> = entries.iter().map(|s| s.to_string()).collect();
-            let selection = AudioSelection { mode, include: list.clone(), exclude: list, own: false };
+            let selection = AudioSelection { mode, include: list.clone(), exclude: list, ..Default::default() };
             let sound = record(|stop, sink| run_audio(&selection, stop, sink));
             let levels = [1000, 1700, 2300].map(|hz| tone_level(hz, &sound) / LEVEL);
             println!("{mode:?} {entries:?}: {levels:.3?}");
@@ -623,7 +657,7 @@ mod tests {
         ];
         for (mode, entries, own, expected) in cases {
             let list: Vec<_> = entries.iter().map(|s| s.to_string()).collect();
-            let selection = AudioSelection { mode, include: list.clone(), exclude: list, own };
+            let selection = AudioSelection { mode, include: list.clone(), exclude: list, own, ..Default::default() };
             let sound = record(|stop, sink| run_audio(&selection, stop, sink));
             let levels = [1250, 1950, 2650].map(|hz| tone_level(hz, &sound) / LEVEL);
             println!("{mode:?} {entries:?} {own}: {levels:.3?}");
@@ -631,6 +665,22 @@ mod tests {
                 assert!(if expected { (0.8..1.2).contains(&level) } else { level < 0.05 });
             }
         }
+    }
+
+    #[test]
+    fn a_parent_is_older_than_its_child() {
+        let mut child = Command::new("cmd").args(["/c", "pause"]).stdin(std::process::Stdio::piped()).spawn().unwrap();
+        let (own, pid) = (std::process::id(), child.id());
+        let mut map = processes();
+        assert_eq!(map[&pid].parent, own);
+        forget_wrong_parents(&mut map, &[pid]);
+        assert_eq!(map[&pid].parent, own);
+        // As if we had got the number of whoever started it.
+        map.get_mut(&own).unwrap().parent = pid;
+        forget_wrong_parents(&mut map, &[own]);
+        assert_eq!(map[&own].parent, 0);
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]

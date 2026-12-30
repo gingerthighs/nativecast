@@ -15,7 +15,8 @@ const MEDIA_HEADER = 13;
 /** An encoded picture or piece of sound. `pts` is in µs. */
 export interface Packet {
   pts: number;
-  key: boolean;
+  /** Not 0 for keyframes. For sound it is the number of the sound. */
+  mark: number;
   data: Uint8Array<ArrayBuffer>;
 }
 
@@ -23,6 +24,14 @@ export interface Packet {
 export interface Picture {
   /** 0 if the host only knows one, which has no name then. */
   number: number;
+  name: string;
+}
+
+/** One of the sounds that the host transmits separately. */
+export interface Sound {
+  number: number;
+  /** Contains all the others, so either this one is needed or those. */
+  whole: boolean;
   name: string;
 }
 
@@ -38,9 +47,9 @@ export type Path = "direct" | "own-relay" | "relay";
 /**
  * Messages to the host: offer, address, use the relay (with a report for its
  * log), send a keyframe, largest useful size of a picture, round-trip time, new
- * name of the viewer.
+ * name of the viewer, sounds to transmit.
  */
-type Kind = "O" | "C" | "R" | "K" | "L" | "T" | "M";
+type Kind = "S" | "O" | "C" | "R" | "K" | "L" | "T" | "M";
 
 export class Connection {
   path: Path | null = null;
@@ -65,6 +74,8 @@ export class Connection {
     private readonly ownRelay: boolean,
     private readonly onPacket: (picture: number | null, packet: Packet) => void,
     private readonly onPictures: (pictures: Picture[]) => void,
+    /** Gets an empty list if there is only one. */
+    private readonly onSounds: (sounds: Sound[]) => void,
     /** Whether to rather call again through this relay than to use a public one. */
     private readonly canChange: (offer: Offer) => boolean,
   ) {
@@ -96,6 +107,7 @@ export class Connection {
   async open(allowDirect = true): Promise<Path | null> {
     this.session.listen((kind: string, body: string) => {
       if (kind === "P") this.onPictures(parsePictures(body));
+      else if (kind === "S") this.onSounds(parseSounds(body));
       else if (kind === "Y") {
         const [url = "", key = "", pass = ""] = body.split("\n");
         this.onOffer({ url, key, pass });
@@ -117,7 +129,7 @@ export class Connection {
     }
     if (!direct) {
       setTimeout(() => this.pc?.close(), CLOSE_DELAY);
-      this.session.receive((picture: number | null, pts: number, key: boolean, data: Uint8Array<ArrayBuffer>) => this.onPacket(picture, { pts, key, data }));
+      this.session.receive((picture: number | null, pts: number, mark: number, data: Uint8Array<ArrayBuffer>) => this.onPacket(picture, { pts, mark, data }));
       this.send("R", this.report());
     }
     this.path = direct ? "direct" : this.ownRelay ? "own-relay" : "relay";
@@ -224,6 +236,14 @@ function parsePictures(text: string): Picture[] {
   });
 }
 
+/** One line for each sound: its number, `*` if it contains the others, and its name. */
+function parseSounds(text: string): Sound[] {
+  return text.split("\n").filter(Boolean).map((line) => {
+    const [number, whole, ...name] = line.split(" ");
+    return { number: Number(number), whole: whole === "*", name: name.join(" ") };
+  });
+}
+
 /** For example "srflx/v4" for a public address. */
 function kindOf(candidate: string): string {
   const parts = candidate.trim().split(" ");
@@ -245,7 +265,7 @@ class Assembler {
       const head = new DataView(content.buffer, content.byteOffset, MEDIA_HEADER);
       this.packet = {
         pts: Number(head.getBigUint64(4, true)),
-        key: head.getUint8(12) !== 0,
+        mark: head.getUint8(12),
         data: new Uint8Array(head.getUint32(0, true)),
       };
       this.filled = 0;
