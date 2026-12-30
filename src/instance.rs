@@ -3,7 +3,7 @@
 
 use crate::{
     platform::{Listener, connect, listen},
-    proto::ShareCode,
+    short::Invite,
 };
 use anyhow::{Context, Result, ensure};
 use std::time::Duration;
@@ -22,7 +22,7 @@ const TAKEN: u8 = 1;
 /// What a second start asks of the window that is already open.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Call {
-    pub code: Option<ShareCode>,
+    pub code: Option<Invite>,
     /// Wayland: proves that the user caused this, so the window may take the focus.
     pub token: Option<String>,
 }
@@ -103,6 +103,7 @@ fn parse(text: &str) -> Result<Call> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::ShareCode;
     use std::sync::{Arc, Mutex};
 
     fn unused_name() -> String {
@@ -111,7 +112,7 @@ mod tests {
 
     fn call() -> Call {
         let code = ShareCode { id: iroh::SecretKey::from_bytes(&[1; 32]).public(), token: [2; 16] };
-        Call { code: Some(code), token: Some("kwin-1".into()) }
+        Call { code: Some(Invite::Full(code)), token: Some("kwin-1".into()) }
     }
 
     async fn ours(name: &str) -> Listener {

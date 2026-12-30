@@ -6,19 +6,25 @@ use crate::{
     friends::{self, Friend, Friends},
     proto::{self, ALPN, ALPN_1, ShareCode, Token},
     share::{CLOSE_ENDED, Path, Share},
+    short::{self, Entry, Invite, ShortCode},
     web,
 };
 use anyhow::{Context, Result};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
+    address_lookup::PkarrRelayClient,
     endpoint::{Connection, Incoming, QuicTransportConfig, QuicTransportConfigBuilder, VarInt, presets},
 };
 use noq_proto::congestion::Bbr3Config;
 use std::{
+    collections::{HashMap, hash_map::Entry as Slot},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
-use tokio::sync::watch;
+use tokio::{
+    sync::{Notify, watch},
+    time::timeout,
+};
 
 pub const CLOSE_DENIED: VarInt = VarInt::from_u32(1);
 pub const CLOSE_OFFLINE: VarInt = VarInt::from_u32(2);
@@ -36,6 +42,10 @@ pub struct Node {
     offer: Mutex<Option<OwnRelay>>,
     /// For streams that come through the relay of their host.
     through_relay: tokio::sync::Mutex<Option<(OwnRelay, Endpoint)>>,
+    /// Where short codes lead to the whole ones.
+    directory: PkarrRelayClient,
+    /// Somebody has a new code.
+    new_codes: Notify,
 }
 
 /// The user's page for viewers in the browser. Its relay has the same address.
@@ -127,6 +137,8 @@ impl Node {
             .bind()
             .await
             .context("Netzwerk konnte nicht gestartet werden")?;
+        let directory =
+            PkarrRelayClient::new(short::DIRECTORY.parse()?, ep.tls_config().clone(), ep.dns_resolver()?.clone());
         let node = Arc::new(Self {
             ep,
             friends,
@@ -135,9 +147,14 @@ impl Node {
             page: watch::Sender::new(page),
             offer: Default::default(),
             through_relay: Default::default(),
+            directory,
+            new_codes: Notify::new(),
         });
         tokio::spawn(accept_loop(node.clone(), node.ep.clone(), false));
         tokio::spawn(own_relay_loop(node.clone()));
+        // Tests come with an identity of their own each time, and most need no entry.
+        #[cfg(not(test))]
+        tokio::spawn(short_codes_loop(node.clone()));
         Ok(node)
     }
 
@@ -145,8 +162,22 @@ impl Node {
         ShareCode { id: self.ep.id(), token: friend.token }
     }
 
+    /// The whole code, which a short one only leads to.
+    pub async fn find(&self, code: &Invite) -> Result<ShareCode> {
+        match code {
+            Invite::Full(code) => Ok(*code),
+            Invite::Short(code) => {
+                let found = timeout(FIND_TIME, short::find(&self.directory, code)).await;
+                found.map_err(anyhow::Error::from).flatten().context(
+                    "Zu diesem kurzen Code ist gerade niemand zu finden. Stimmt er, muss nativecast beim Streamer laufen.",
+                )
+            }
+        }
+    }
+
     /// Has to be called after a change in the list of friends.
     pub fn recheck(&self) {
+        self.new_codes.notify_one();
         if let Some(share) = self.share() {
             share.recheck();
         }
@@ -217,6 +248,41 @@ fn transport(window: u64) -> Result<QuicTransportConfigBuilder> {
         .send_window(window)
         .max_idle_timeout(Some(Duration::from_secs(10).try_into()?))
         .keep_alive_interval(Duration::from_secs(2)))
+}
+
+const FIND_TIME: Duration = Duration::from_secs(10);
+/// The directory forgets entries that nobody renews.
+const RENEW_ENTRY: Duration = Duration::from_secs(300);
+const RETRY_ENTRY: Duration = Duration::from_secs(20);
+
+/// Keeps the entries that short codes lead to, also while nobody streams. Viewers
+/// can wait for the stream then.
+#[cfg_attr(test, allow(dead_code))]
+async fn short_codes_loop(node: Arc<Node>) {
+    let mut entries: HashMap<Token, (Entry, Instant)> = HashMap::new();
+    loop {
+        let friends = node.friends.list();
+        entries.retain(|token, _| friends.iter().any(|f| f.token == *token));
+        for f in &friends {
+            if let Slot::Vacant(slot) = entries.entry(f.token) {
+                let code = ShortCode::new(&f.token);
+                let Ok(entry) = tokio::task::spawn_blocking(move || Entry::new(&code)).await else { continue };
+                slot.insert((entry, Instant::now()));
+            }
+        }
+        for (token, (entry, due)) in &mut entries {
+            if *due <= Instant::now() {
+                let code = ShareCode { id: node.ep.id(), token: *token };
+                let result = timeout(FIND_TIME, entry.publish(&node.directory, &code)).await;
+                *due = Instant::now() + if matches!(result, Ok(Ok(()))) { RENEW_ENTRY } else { RETRY_ENTRY };
+            }
+        }
+        let next = entries.values().map(|(_, due)| *due).min();
+        tokio::select! {
+            _ = tokio::time::sleep_until(next.unwrap_or(Instant::now() + RENEW_ENTRY).into()) => {}
+            _ = node.new_codes.notified() => {}
+        }
+    }
 }
 
 /// Where the page from `web/compose.yml` is reachable if it runs on this computer.

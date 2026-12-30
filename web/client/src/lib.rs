@@ -4,12 +4,15 @@
 #[path = "../../../src/proto.rs"]
 #[allow(dead_code)]
 mod proto;
+#[path = "../../../src/short.rs"]
+mod short;
 #[path = "../../../src/sync.rs"]
 #[allow(dead_code)]
 mod sync;
 
 use iroh::{
     Endpoint, EndpointAddr, RelayConfig, RelayMap, RelayMode, RelayUrl,
+    address_lookup::PkarrRelayClient,
     endpoint::{
         ApplicationClose, ConnectOptions, Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream,
         presets,
@@ -55,7 +58,23 @@ fn is_outdated(error: &dyn std::fmt::Debug) -> bool {
 
 #[wasm_bindgen(js_name = isValidCode)]
 pub fn is_valid_code(code: &str) -> bool {
-    code.parse::<proto::ShareCode>().is_ok()
+    code.parse::<short::Invite>().is_ok()
+}
+
+/// Looks up the whole code if it is a short one.
+#[wasm_bindgen(js_name = findCode)]
+pub async fn find_code(code: &str) -> Result<String, JsValue> {
+    match code.parse().map_err(|_| "invalid")? {
+        short::Invite::Full(code) => Ok(code.to_string()),
+        short::Invite::Short(code) => {
+            let directory = PkarrRelayClient::new(short::DIRECTORY.parse().map_err(|_| "invalid")?);
+            let found = short::find(&directory, &code).await.map_err(|e| {
+                web_sys::console::warn_1(&format!("{e:?}").into());
+                "unknown"
+            })?;
+            Ok(found.to_string())
+        }
+    }
 }
 
 /// This browser's end of all connections.

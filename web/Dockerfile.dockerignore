@@ -1,5 +1,6 @@
 *
 !src/proto.rs
+!src/short.rs
 !src/sync.rs
 !web
 web/dist

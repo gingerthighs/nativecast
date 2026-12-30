@@ -25,15 +25,16 @@ check "Icon" test -s "$XDG_DATA_HOME/icons/hicolor/scalable/apps/nativecast.svg"
 handler() { gio mime x-scheme-handler/nativecast 2>&1 | grep -q 'nativecast\.desktop'; }
 check "nativecast ist für nativecast:// zuständig" handler
 
-NATIVECAST_CONFIG=$tmp/host "$bin" share --test-pattern --no-audio --seconds 110 > "$out/host.txt" 2>&1 &
+NATIVECAST_CONFIG=$tmp/host "$bin" share --test-pattern --no-audio --seconds 150 > "$out/host.txt" 2>&1 &
 for _ in $(seq 60); do
   code=$(sed -n 's/^Code: //p' "$out/host.txt")
   [ -n "$code" ] && break
   sleep 0.25
 done
+short=$(sed -n 's/^Kurzer Code: //p' "$out/host.txt")
 [ -n "$code" ] || { cat "$out/host.txt"; echo "FEHLER: Host startet nicht"; exit 1; }
 sleep 3
-export code
+export code short
 
 window() {
   # The host only encodes, and says so once a second, while somebody watches.
@@ -65,10 +66,16 @@ window() {
   sleep 7
   check "Link ohne offenes Fenster startet und schaut zu" watched
   kill $third
+  check "Link beendet: der Host merkt es" noticed
+  "$bin" "nativecast://watch/$short" > "$out/short.txt" 2>&1 &
+  fourth=$!
+  sleep 8
+  check "Kurzer Link startet und schaut zu" watched
+  kill $fourth
   exit $failed
 }
 export -f window
-timeout 100 dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" bash -c window || failed=1
+timeout 140 dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" bash -c window || failed=1
 
 "$bin" uninstall > "$out/uninstall.txt" 2>&1
 check "Eintrag wieder entfernt" test ! -e "$entry"

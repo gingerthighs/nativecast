@@ -1,4 +1,4 @@
-import init, { Client, Clock, type Session, isValidCode } from "../client/pkg/nativecast_web.js";
+import init, { Client, Clock, type Session, findCode, isValidCode } from "../client/pkg/nativecast_web.js";
 import { Connection, type Path } from "./connection.ts";
 import { AudioPlayer, Speaker, now } from "./player.ts";
 import { type Stats, View } from "./view.ts";
@@ -34,6 +34,7 @@ const REASONS = {
   offline: ["Der Stream ist gerade offline", "Es geht von selbst los, sobald er startet."],
   ended: ["Der Stream wurde beendet", "Es geht von selbst weiter, wenn er wieder startet."],
   unreachable: ["Der Streamer ist nicht erreichbar", "Läuft nativecast dort? Ich versuche es weiter."],
+  unknown: ["Der Streamer ist nicht zu finden", "Läuft nativecast dort, und stimmt der Link? Ich versuche es weiter."],
   lost: ["Verbindung verloren", "Ich verbinde neu."],
   paused: ["Du darfst hier gerade nicht zuschauen", "Es geht von selbst los, sobald du es wieder darfst."],
   denied: ["Dieser Link ist nicht mehr gültig", "Lass dir einen neuen schicken."],
@@ -68,7 +69,10 @@ const FINAL: Reason[] = ["denied", "invalid", "outdated", "unsupported", "unload
 
 // Everything after /t/ or #, so the code can also be kept from the server.
 function codeFrom(text: string): string | null {
-  return text.match(/nc1[a-z2-7]{20,}/i)?.[0] ?? null;
+  const [code] = text.match(/nc1[a-z2-7]{20,}|\b[a-z2-7]{4}(-[a-z2-7]{4}){2}\b/i) ?? [];
+  // Typed by hand, maybe without hyphens.
+  const typed = text.replace(/[\s-]/g, "");
+  return code ?? (/^[a-z2-7]{12}$/i.test(typed) ? typed : null);
 }
 
 function load(key: string): string | null {
@@ -452,6 +456,18 @@ async function watch(code: string | null): Promise<void> {
     return fail("unloaded", true);
   }
   if (!code || !isValidCode(code)) return fail("invalid");
+  say("Verbinde…", "", { busy: true });
+  // Everything else works with the whole code, older apps included.
+  for (;;) {
+    try {
+      code = await findCode(code);
+      break;
+    } catch (e) {
+      const reason = typeof e === "string" ? known(e) : "network";
+      say(...REASONS[reason], { busy: true });
+      await new Promise((resolve) => setTimeout(resolve, RETRY));
+    }
+  }
   if (load("app-first") === "1") openApp(code);
   const speaker = new Speaker();
   setUpControls(speaker);

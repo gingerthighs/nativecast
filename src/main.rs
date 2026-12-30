@@ -18,6 +18,7 @@ mod proto;
 mod remote;
 mod render;
 mod share;
+mod short;
 mod sync;
 mod ui;
 mod update;
@@ -124,7 +125,7 @@ fn main() -> Result<()> {
 
 fn run() -> Result<()> {
     let mut args = Args(std::env::args().skip(1).collect());
-    let code = args.0.first().and_then(|a| a.parse::<proto::ShareCode>().ok());
+    let code = args.0.first().and_then(|a| a.parse::<short::Invite>().ok());
     // Links come from anywhere, so whatever else is in them is never a command.
     let link = args.0.first().is_some_and(|a| a.to_ascii_lowercase().starts_with(web::APP_LINK));
     if args.0.is_empty() || code.is_some() || link {
@@ -150,7 +151,8 @@ fn run() -> Result<()> {
             for f in friends {
                 let watch = if f.watch { "darf zuschauen" } else { "darf nicht zuschauen" };
                 let code = proto::ShareCode { id: secret.public(), token: f.token };
-                println!("{} ({watch}, Steuerung {}): {code}", f.name, f.control.label());
+                println!("{} ({watch}, Steuerung {}): {}", f.name, f.control.label(), short::ShortCode::new(&f.token));
+                println!("  Langer Code: {code}");
             }
             Ok(())
         }
@@ -276,6 +278,8 @@ fn cli_share(mut args: Args) -> Result<()> {
         None if everybody.is_empty() => vec![friend(&node.friends, "Freund 1")?],
         None => everybody,
     };
+    // There may be a new one.
+    node.recheck();
     let share = share::Share::start(rt.handle(), cfg, || {});
     // Nobody is there to answer.
     share.door.unattended();
@@ -285,8 +289,10 @@ fn cli_share(mut args: Args) -> Result<()> {
     for f in &shown {
         let who = if shown.len() > 1 { format!(" für {}", f.name) } else { String::new() };
         let code = node.code(f);
+        let short = short::ShortCode::new(&f.token);
+        println!("Kurzer Code{who}: {short}");
         println!("Code{who}: {code}");
-        if let Some(link) = web::link(&page, &code) {
+        if let Some(link) = web::link(&page, &short) {
             println!("Link{who}: {link}");
         }
     }
@@ -331,11 +337,12 @@ fn cli_watch(mut args: Args) -> Result<()> {
     if args.0.is_empty() {
         bail!("Code fehlt");
     }
-    let code = args.0.remove(0).parse()?;
+    let code = args.0.remove(0).parse::<short::Invite>()?;
     args.finish()?;
 
     let rt = runtime();
     let node = start_node(&rt)?;
+    let code = rt.block_on(node.find(&code))?;
     let watch = watch::Watch::start(rt.handle(), node.clone(), code, || {});
     watch.set_limit(limit);
     if mute {

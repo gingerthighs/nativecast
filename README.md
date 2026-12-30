@@ -60,12 +60,21 @@ Jeder Freund hat seinen eigenen Code und eigene Rechte. Änderungen gelten sofor
 
 Bis Version 0.3 hatten alle denselben Code. Er gilt nicht mehr und verschwindet beim Update aus der Liste. Wer ihn noch benutzt, braucht einen eigenen.
 
+### Kurze und lange Codes
+
+**Code kopieren** ergibt einen kurzen Code wie `k3vq-7mfa-x2ne`. Er lässt sich auch vorlesen und abtippen, Bindestriche und Großschreibung sind egal. Auch die Links enthalten ihn.
+
+- Der kurze Code führt nur zum langen, der mit `nc1` beginnt. Den legt nativecast verschlüsselt im öffentlichen Verzeichnis von iroh ab, über das sich beide Seiten ohnehin finden. Lesen kann ihn dort nur, wer den kurzen Code hat.
+- Beim ersten Mal muss nativecast beim Streamer laufen oder kurz vorher gelaufen sein. Danach merkt sich das Programm des Zuschauers den langen Code.
+- Freunde mit Version 0.6 oder älter brauchen den langen: **Mehr → Langen Code kopieren**. Codes und Links, die du schon verschickt hast, gelten weiter.
+- Eine eigene Webseite versteht kurze Links erst nach einer [Aktualisierung](#webseite-selbst-hosten).
+
 ### Links, die nativecast öffnen
 
 Statt den Code einzufügen, reicht auch ein Klick auf einen Link. nativecast öffnet sich dann und zeigt den Stream, auch wenn es schon läuft.
 
 - **Für Discord und andere Chats**: **Mehr → Link für den Browser kopieren**, nötig ist eine [eigene Webseite](#zuschauen-im-browser). Dort führt **In der App öffnen** zu nativecast. Mit dem Haken bei **Links immer in der App öffnen** geschieht das beim nächsten Mal von selbst.
-- **Direkt**: **Mehr → Link für die App kopieren** ergibt `nativecast://watch/nc1…`. Discord macht solche Links nicht anklickbar, die Adresszeile des Browsers und manche anderen Programme schon.
+- **Direkt**: **Mehr → Link für die App kopieren** ergibt `nativecast://watch/k3vq-7mfa-x2ne`. Discord macht solche Links nicht anklickbar, die Adresszeile des Browsers und manche anderen Programme schon.
 
 nativecast muss dafür installiert sein: unter Windows [als App](#windows-10-2004-oder-neuer), unter Linux mit [`nativecast install`](#startmenü-und-icon-unter-linux).
 
@@ -112,14 +121,14 @@ Unter Linux stehen darunter auch **Kanäle und Ausgabegeräte**, zum Beispiel di
 
 ### Zuschauen im Browser
 
-Mit einer eigenen kleinen Webseite reicht zum Zuschauen ein Link wie `https://cast.example.com/t/nc1…`. Die Seite besteht nur aus Dateien. Der Stream läuft wenn möglich nicht über ihren Server, sondern vom Browser direkt zum Streamer (WebRTC, verschlüsselt).
+Mit einer eigenen kleinen Webseite reicht zum Zuschauen ein Link wie `https://cast.example.com/t/k3vq-7mfa-x2ne`. Die Seite besteht nur aus Dateien. Der Stream läuft wenn möglich nicht über ihren Server, sondern vom Browser direkt zum Streamer (WebRTC, verschlüsselt).
 
 1. Die Seite auf einen Server bringen, siehe [Webseite selbst hosten](#webseite-selbst-hosten).
 2. In der App unter **Eigene Webseite und Relay** ihre Adresse eintragen. Danach gibt es bei jedem Freund auch **Mehr → Link für den Browser kopieren**.
 
 - Browser: aktuelle Versionen von Chrome, Edge und Firefox. Safari ist nicht getestet.
 - Niemand muss sich anmelden oder einen Namen eingeben. Zuschauer heißen zuerst zum Beispiel „Gast 123“ und können ihren Namen unten links ändern, auch während des Streams.
-- Der Link enthält den Code des Freundes und gilt genauso lange. Der Webserver sieht ihn beim Aufruf. Mit `/t/#nc1…` bleibt er im Browser.
+- Der Link enthält den Code des Freundes und gilt genauso lange. Der Webserver sieht ihn beim Aufruf. Mit einem `#` vor dem Code, also `/t/#k3vq-7mfa-x2ne`, bleibt er im Browser.
 - Mehrere Bilder zeigt die Seite wie die App. Über ein öffentliches Relay und auf Geräten, die nicht alle gleichzeitig schaffen, gibt es eines auf einmal; umschalten lässt es sich unten in der Leiste.
 - Nach einem Update von nativecast auch die Seite [aktualisieren](#webseite-selbst-hosten). Ältere Seiten funktionieren weiter, zeigen aber nur das erste Bild.
 - Zum Verbindungsaufbau nutzen beide Seiten die öffentlichen Server von [iroh](https://www.iroh.computer) sowie STUN-Server von Cloudflare und Google. Diese sehen IP-Adressen, aber keine Inhalte.
@@ -327,6 +336,7 @@ Das Programm liegt danach in `target/release`. Ohne Fenster lässt es sich auch 
 | `src/sync.rs` | Wiedergabeuhr, hält Bild und Ton zusammen |
 | `src/instance.rs` | Findet ein schon offenes Fenster |
 | `src/update.rs` | Sucht nach neuen Versionen und tauscht das Programm aus |
+| `src/short.rs` | Kurze Codes |
 | `src/net.rs`, `src/proto.rs` | Verbindung, Code, Paketformat |
 | `src/web.rs`, `web/` | Zuschauer im Browser: WebRTC im Host, Webseite aus TypeScript, WebAssembly und WebCodecs |
 | `src/platform/windows` | Windows.Graphics.Capture, Media Foundation, WASAPI, SendInput, Installation |

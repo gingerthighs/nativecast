@@ -8,7 +8,7 @@ COPY web/client/Cargo.toml web/client/
 RUN cargo install --locked wasm-bindgen-cli --version "$(sed -n 's/^wasm-bindgen = "=\(.*\)"/\1/p' web/client/Cargo.toml)"
 COPY web/package.json web/package-lock.json web/
 RUN cd web && npm ci --ignore-scripts --no-audit --no-fund
-COPY src/proto.rs src/sync.rs src/
+COPY src/proto.rs src/short.rs src/sync.rs src/
 COPY web web
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/web/client/target web/build.sh
 

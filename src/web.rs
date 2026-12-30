@@ -73,7 +73,7 @@ const CHUNK: usize = 32 << 10;
 type Message = (u8, Vec<u8>);
 
 /// Address that opens a stream in the browser, for a page made by `web/build.sh`.
-pub fn link(page: &str, code: &proto::ShareCode) -> Option<String> {
+pub fn link(page: &str, code: &impl std::fmt::Display) -> Option<String> {
     page_url(page).map(|page| format!("{page}/t/{code}"))
 }
 
@@ -81,7 +81,7 @@ pub const APP_LINK: &str = "nativecast:";
 
 /// Address that opens a stream in this program, if it is installed. The code is
 /// not the first part, because that is too long for the name of a host.
-pub fn app_link(code: &proto::ShareCode) -> String {
+pub fn app_link(code: &impl std::fmt::Display) -> String {
     format!("{APP_LINK}//watch/{code}")
 }
 

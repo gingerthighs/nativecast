@@ -15,6 +15,7 @@ use crate::{
     remote::{Phase, Policy},
     render::VideoRenderer,
     share::{FPS, HEIGHTS, MAX_PICTURES, MBIT, PictureStatus, Settings, Share, ShareConfig, check_height},
+    short::{Invite, ShortCode},
     update::{self, State, Updater, Version},
     watch::{Picture, Watch, WatchStatus},
     web,
@@ -129,6 +130,9 @@ pub struct App {
     /// Name of somebody new, and the one that is being changed.
     friend_input: String,
     friend_name: String,
+    /// What became of short codes, and how many are still looked up.
+    found: Arc<Mutex<Vec<Result<ShareCode, String>>>>,
+    finding: usize,
     /// New codes that have not been copied yet.
     unsent: Vec<Token>,
     copied: Option<(Token, Instant)>,
@@ -204,7 +208,7 @@ type Next = Arc<Mutex<Option<PathBuf>>>;
 struct Requests {
     closing: bool,
     /// From the command line, opened once the network is up.
-    codes: Vec<ShareCode>,
+    codes: Vec<Invite>,
 }
 
 /// Everything `App::new` needs besides the window.
@@ -213,13 +217,13 @@ struct Start {
     cfg: Config,
     secret: iroh::SecretKey,
     listener: Option<platform::Listener>,
-    code: Option<ShareCode>,
+    code: Option<Invite>,
     broken_link: bool,
     next: Next,
 }
 
 /// `broken_link`: the program was started with a link that contains no code.
-pub fn run(code: Option<ShareCode>, broken_link: bool) -> eframe::Result {
+pub fn run(code: Option<Invite>, broken_link: bool) -> eframe::Result {
     let mut cfg = Config::load();
     let (secret, _) = net::load_identity(&mut cfg);
     let rt = crate::runtime();
@@ -300,7 +304,7 @@ impl App {
         app
     }
 
-    fn offline(rt: tokio::runtime::Runtime, mut cfg: Config, code: Option<ShareCode>) -> Self {
+    fn offline(rt: tokio::runtime::Runtime, mut cfg: Config, code: Option<Invite>) -> Self {
         let profiles = profile::load(&cfg);
         let (secret, friends) = net::load_identity(&mut cfg);
         Self {
@@ -313,6 +317,8 @@ impl App {
             friend_input: String::new(),
             friend_name: String::new(),
             unsent: Vec::new(),
+            found: Default::default(),
+            finding: 0,
             copied: None,
             name: cfg.get("name").map(str::to_owned).unwrap_or_else(crate::default_name),
             sources: Vec::new(),
@@ -453,6 +459,22 @@ impl App {
         // Only a profile has a place for the restore token.
         self.renew = self.profile.map(|_| Renew::Unsaved);
         share.change_sources(share.sources(), self.profile.map(|_| String::new()));
+    }
+
+    /// Short codes have to be looked up first.
+    fn open_code(&mut self, ctx: &egui::Context, code: Invite) {
+        let Some(node) = self.node() else { return };
+        if let Invite::Full(code) = code {
+            return self.start_watch(ctx, code);
+        }
+        self.code_error = None;
+        self.finding += 1;
+        let (found, ctx) = (self.found.clone(), ctx.clone());
+        self.rt.spawn(async move {
+            let result = node.find(&code).await.map_err(|e| e.to_string());
+            found.lock().unwrap().push(result);
+            ctx.request_repaint();
+        });
     }
 
     fn start_watch(&mut self, ctx: &egui::Context, code: ShareCode) {
@@ -791,7 +813,7 @@ impl App {
                             Er gilt, bis du nativecast beendest oder den Eintrag entfernst.";
                 if ui.button("Code bis zum Neustart kopieren").on_hover_text(hint).clicked() {
                     let new = Friend::temporary(&list);
-                    ui.ctx().copy_text(ShareCode { id: self.id, token: new.token }.to_string());
+                    ui.ctx().copy_text(ShortCode::new(&new.token).to_string());
                     ui.ctx().request_repaint_after(Duration::from_secs(2));
                     self.copied = Some((new.token, Instant::now()));
                     list.push(new);
@@ -821,7 +843,7 @@ impl App {
     }
 
     fn friend_rows(&mut self, ui: &mut egui::Ui, f: &mut Friend, watching: bool, pictures: &[String]) {
-        let code = ShareCode { id: self.id, token: f.token };
+        let code = ShortCode::new(&f.token);
         let unsent = self.unsent.contains(&f.token);
         let mut copy = None;
         ui.horizontal(|ui| {
@@ -841,6 +863,11 @@ impl App {
                     let button = ui.button("Link für die App kopieren");
                     if button.on_hover_text("Öffnet nativecast, wenn es installiert ist").clicked() {
                         copy = Some(web::app_link(&code));
+                    }
+                    let button = ui.button("Langen Code kopieren");
+                    let hint = "Für Freunde mit Version 0.6 oder älter. Beide Codes gelten gleich lange.";
+                    if button.on_hover_text(hint).clicked() {
+                        copy = Some(ShareCode { id: self.id, token: f.token }.to_string());
                     }
                     if ui.button("Neuer Code…").clicked() {
                         self.ask_friend = Some(AskFriend::Renew(f.token));
@@ -1571,7 +1598,7 @@ impl App {
             let entered = ui.add(edit).lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             let ready = self.node().is_some() && !self.code_input.trim().is_empty();
             if ui.add_enabled(ready, egui::Button::new("Verbinden")).clicked() || (entered && ready) {
-                match self.code_input.parse() {
+                match self.code_input.parse::<Invite>() {
                     Ok(code) => open = Some(code),
                     Err(e) => self.code_error = Some(format!("{e:#}")),
                 }
@@ -1579,6 +1606,11 @@ impl App {
         });
         if let Some(e) = &self.code_error {
             ui.colored_label(BAD, e);
+        } else if self.finding > 0 {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.weak("Suche den Streamer…");
+            });
         }
         ui.horizontal(|ui| {
             ui.label("Auflösung");
@@ -1607,13 +1639,13 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 for (code, name) in recent {
                     if ui.add_enabled(self.node().is_some(), egui::Button::new(name)).clicked() {
-                        open = Some(code);
+                        open = Some(Invite::Full(code));
                     }
                 }
             });
         }
         if let Some(code) = open {
-            self.start_watch(&ctx, code);
+            self.open_code(&ctx, code);
         }
     }
 
@@ -2009,7 +2041,15 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         if self.node().is_some() {
             let codes = std::mem::take(&mut self.requests.lock().unwrap().codes);
-            codes.into_iter().for_each(|code| self.start_watch(&ctx, code));
+            codes.into_iter().for_each(|code| self.open_code(&ctx, code));
+            let found = std::mem::take(&mut *self.found.lock().unwrap());
+            for result in found {
+                self.finding = self.finding.saturating_sub(1);
+                match result {
+                    Ok(code) => self.start_watch(&ctx, code),
+                    Err(e) => self.code_error = Some(e),
+                }
+            }
         }
         if let State::Ready(program) = self.update.state() {
             self.hand_over(&ctx, program);
@@ -2959,6 +2999,7 @@ mod tests {
         let raise: platform::Raiser = Box::new(move |token| seen.lock().unwrap().push(token.map(str::to_owned)));
         let take = h.app.later_starts(h.ctx.clone(), Some(raise));
         let code = ShareCode { id: iroh::SecretKey::from_bytes(&[1; 32]).public(), token: [1; 16] };
+        let code = Invite::Full(code);
         assert!(take(Call { code: Some(code), token: Some("t".into()) }));
         assert!(take(Call::default()));
         assert_eq!(*raised.lock().unwrap(), [Some("t".to_owned()), None]);

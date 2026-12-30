@@ -77,6 +77,7 @@ wait_for_code() {
     [ -n "$code" ] && break
     sleep 0.25
   done
+  short=$(sed -n 's/^Kurzer Code: //p' "$out/$1.txt")
   [ -n "$code" ] || { cat "$out/$1.txt"; bad "Host $1 startet nicht"; exit 1; }
   sleep 3
 }
@@ -150,6 +151,8 @@ check "Browser direkt: Weg" equal "$(field "$result" path)" direct
 check "Browser direkt: 25 fps oder mehr" at_least "$(field "$result" fps)" 25
 check "Browser direkt: Bild stimmt (Farben)" at_least "$(colors "$out/browser-direct.png")" 7
 check "Browser direkt: Ton kommt an (Pegel)" at_least "$(field "$result" peak)" 0.1
+result=$(code=$short; browser browser-short "" 4)
+check "Browser mit kurzem Link: Bild kommt an" at_least "$(field "$result" fps)" 20
 before=$(relayed)
 result=$(browser browser-relay "?relay" 8)
 check "Browser über das eigene Relay: Weg" equal "$(field "$result" path)" own-relay

@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 anyhow = "1.0.105"
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
 bytes = "1.12.2"
 cpal = "0.18.2"
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "wayland", "x11", "clipboard", "default_fonts", "links"] }
